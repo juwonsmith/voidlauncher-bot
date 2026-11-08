@@ -35,7 +35,7 @@ export function helpMessage(): string {
     "&#128188; Group wallet launches use the group launch wallet.",
     "&#127890; Bags launches use the group launch wallet.",
     "&#129001; Robinhood Chain launches use the Robinhood ETH wallet.",
-    "&#128176; Creator fees: <code>/claimfees</code> claims them into the group wallet; group admins export its key in a DM with <code>/exportgroupwallet</code>."
+    "&#128176; Creator fees: <code>/claimfees</code> claims them into the group wallet; the group's owner exports its key in a DM with <code>/exportgroupwallet</code>."
   ].join("\n");
 }
 
@@ -175,8 +175,8 @@ export function commandHelpMessage(): string {
     "<code>/claimmyfees</code> - claim your personal wallets' creator fees",
     "",
     "<b>DM Only</b>",
-    "<code>/exportgroupwallet</code> - group owners and admins: choose a group and export its wallet keys",
-    "<code>/exportgroupwallet &lt;group_id&gt;</code> - export a specific group's wallet keys",
+    "<code>/exportgroupwallet</code> - group owners: choose a group you own and export its wallet keys",
+    "<code>/exportgroupwallet &lt;group_id&gt;</code> - export a specific group's wallet keys, if you own the group",
     "<code>/exportmywallet</code> - export your personal wallet keys",
     "",
     `Supported launchpads: <b>Pump.fun</b>, <b>Bonk</b>, <b>Bags</b>, and <b>Robinhood Chain</b> (via ${

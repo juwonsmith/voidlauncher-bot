@@ -363,8 +363,8 @@ bot.command("rhmybalance", async (ctx) => {
   }
 });
 
-// Key exports only ever happen in a DM. Members export their own personal wallets; a group's owner and admins export
-// the group's wallets (admins only while ALLOW_GROUP_ADMINS is on); configured admins can export any group's.
+// Key exports only ever happen in a DM. Members export their own personal wallets; only a group's owner exports the
+// group's wallets, so neither group admins nor configured admins can export a group they don't own.
 bot.command("exportmywallet", async (ctx) => {
   if (ctx.chat?.type !== "private") return ctx.reply("Wallet export is only available in DM with the bot.");
   if (!ctx.from) return ctx.reply("I could not identify you.");
@@ -390,7 +390,9 @@ bot.command("exportgroupwallet", async (ctx) => {
 
   const groups = await exportableGroups(ctx.from.id);
   if (groups.length === 0) {
-    return ctx.reply("There's no group wallet you can export. A group's owner and admins can export its wallets here.");
+    return ctx.reply(
+      "There's no group wallet you can export. A group's owner can export its wallets here, as long as the bot is still in the group."
+    );
   }
   return ctx.reply("Select a group wallet to export:", {
     ...telegramReplyOptions,
@@ -2845,15 +2847,13 @@ function walletExportMessage(title: string, exported: ExportedWallets): string {
   ].join("\n");
 }
 
-/** A group's owner and admins may export its wallets (admins only with ALLOW_GROUP_ADMINS); configured admins any group's. */
+/** Only a group's owner may export its wallets. */
 async function canExportGroupWallet(userId: number, groupId: string): Promise<boolean> {
-  if (requireAdmin(userId)) return true;
-
   try {
     const { status } = await bot.telegram.getChatMember(groupId, userId);
-    return status === "creator" || (config.ALLOW_GROUP_ADMINS && status === "administrator");
+    return status === "creator";
   } catch (error) {
-    // Telegram refuses once the bot has left the group; only configured admins can export its wallets then.
+    // Telegram refuses once the bot has left the group, so nobody can export its wallets until the owner adds it back.
     logError("group_export_check_failed", error, { groupId, userId });
     return false;
   }
@@ -2874,7 +2874,7 @@ async function exportableGroups(userId: number): Promise<Array<{ id: string; lab
 
 async function sendGroupWalletExport(ctx: Context, userId: number, groupId: string): Promise<void> {
   if (!(await canExportGroupWallet(userId, groupId))) {
-    await ctx.reply("Only the group's owner and admins can export its wallets.");
+    await ctx.reply("Only the group's owner can export its wallets, and the bot has to be in the group to check that.");
     return;
   }
 
@@ -3168,7 +3168,7 @@ async function setupBotCommands(): Promise<void> {
     { command: "feesettings", description: "Show proposal fee settings" },
     { command: "cashback", description: "Set Pump.fun cashback on/off" },
     { command: "setfees", description: "Set Pump.fun fee sharing" },
-    { command: "exportgroupwallet", description: "DM: export a group's wallets (group admins)" },
+    { command: "exportgroupwallet", description: "DM: export a group's wallets (group owner)" },
     { command: "exportmywallet", description: "DM: export your personal wallets" },
     { command: "launchcheck", description: "Check launch readiness" },
     { command: "status", description: "Admin status and recent launch attempts" },

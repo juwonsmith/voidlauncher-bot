@@ -61,7 +61,7 @@ Wallet private keys can be exported only in DM with the bot:
 /exportgroupwallet <group_id>
 ```
 
-`/exportmywallet` gives a member the keys of their own personal wallets. `/exportgroupwallet` gives a group's wallet keys to that group's owner and admins (admins only while `ALLOW_GROUP_ADMINS=true`); configured admins can export any group's. Both include the Solana key and, when the wallet exists, the Robinhood Chain key. The PumpPortal API key is only shown to configured admins.
+`/exportmywallet` gives a member the keys of their own personal wallets. `/exportgroupwallet` gives a group's wallet keys to that group's owner only: group admins and configured admins can't export a group they don't own. The bot checks with Telegram, so it has to be in the group; if it was removed, the owner adds it back first. Both include the Solana key and, when the wallet exists, the Robinhood Chain key. The PumpPortal API key is only shown to configured admins.
 
 Never run exports in a shared screen/session. Anyone with the private key can drain the wallet.
 
@@ -83,7 +83,7 @@ Creator fees:
 
 Every launch makes its launch wallet the coin's fee receiver, so creator fees build up for the group or personal wallet that paid for it. Treat those wallets as disposable: they pay for launches and claim fees.
 
-- `/claimfees`: any bot admin in the group sees what the group's launch wallets can claim and taps **Claim fees**. The fees land in those wallets; the group's owner or admins then move them by exporting the keys with `/exportgroupwallet` in a DM.
+- `/claimfees`: any bot admin in the group sees what the group's launch wallets can claim and taps **Claim fees**. The fees land in those wallets; the group's owner then moves them by exporting the keys with `/exportgroupwallet` in a DM.
 - `/claimmyfees` does the same for a member's personal wallets, which they export with `/exportmywallet`.
 
 What gets claimed:

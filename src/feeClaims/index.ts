@@ -151,7 +151,7 @@ export function feeClaimResultMessage(scope: FeeClaimScope, outcomes: ChainClaim
     lines.push(
       "",
       scope.kind === "group"
-        ? "The fees are in the group's launch wallet. Its owner and admins can export the wallet key in a DM with the " +
+        ? "The fees are in the group's launch wallet. The group's owner can export the wallet key in a DM with the " +
             "bot: <code>/exportgroupwallet</code>."
         : "The fees are in your launch wallet. Export its key in a DM with the bot: <code>/exportmywallet</code>."
     );
