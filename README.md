@@ -7,11 +7,11 @@ It is built for legitimate community launches: proposal capture, admin review, d
 ## What It Does
 
 - `/idea` collects a proposed coin name, ticker, description, links, and target launchpad.
-- `/review` lets admins see pending proposals.
+- `/review` lets admins see their group's pending proposals. Configured admins see every group's in a DM.
 - `/approve <id>` marks a proposal as approved.
 - `/reject <id> <reason>` rejects a proposal.
-- `/launch <id>` launches only approved proposals.
-- Admins can be either IDs listed in `.env` or Telegram admins of the group where the command is used.
+- `/launch <id>` launches an approved proposal from the bot's own signer wallet. Configured admins only.
+- Admins are either IDs listed in `.env` (configured admins, who can act anywhere) or Telegram admins of the group a proposal was submitted in (who can act on that group's proposals, in that group).
 - Dry-run mode is enabled by default so you can test safely in a group.
 
 ## Setup
@@ -72,7 +72,7 @@ Wallet-funded launches:
 /launchme <proposal_id>
 ```
 
-`/launchgroup` is admin-only and spends from the encrypted group wallet. `/launchme` spends from the caller's personal wallet and can be used by the proposal creator or configured admin.
+`/launchgroup` spends from the encrypted group wallet and can be used by a configured admin or an admin of the group the proposal came from, inside the group. `/launchme` spends from the caller's personal wallet and can be used by the proposal creator or a configured admin.
 
 Creator fees:
 
@@ -204,7 +204,7 @@ This starter keeps `DRY_RUN=true` by default. Before real launches, you should a
 
 - Never paste wallet private keys or API keys into Telegram.
 - Never commit `.env`.
-- If `ALLOW_GROUP_ADMINS=true`, every Telegram admin in the group can approve and launch.
+- If `ALLOW_GROUP_ADMINS=true`, a group's Telegram admins can approve and launch that group's own proposals from that group's wallet. Anyone can create a group, so being a group admin never unlocks the bot's own signer wallet, another group's proposals, `/status` or `/vanityclean`.
 - Use a dedicated launch wallet/API key, not a treasury wallet.
 - Keep launch amounts small until the whole flow is audited.
 - Keep admins limited to trusted Telegram user IDs.

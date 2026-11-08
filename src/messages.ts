@@ -89,7 +89,8 @@ export function proposalMessage(proposal: Proposal, heading = "New Coin Idea"): 
     .join("\n");
 }
 
-export function proposalKeyboard(proposal: Proposal): InlineKeyboardButton[][] {
+/** `apiLaunch`: show the button that spends the bot's own wallet. Only for configured admins. */
+export function proposalKeyboard(proposal: Proposal, options: { apiLaunch?: boolean } = {}): InlineKeyboardButton[][] {
   const rows: InlineKeyboardButton[][] = [];
   const linkButtons: InlineKeyboardButton[] = [];
 
@@ -120,7 +121,7 @@ export function proposalKeyboard(proposal: Proposal): InlineKeyboardButton[][] {
       rows.push([
         { text: "Launch Group", callback_data: `launch_group:${proposal.id}` },
         { text: "Launch Me", callback_data: `launch_me:${proposal.id}` },
-        { text: "Launch API", callback_data: `launch:${proposal.id}` }
+        ...(options.apiLaunch ? [{ text: "Launch API", callback_data: `launch:${proposal.id}` }] : [])
       ]);
     }
   }
@@ -146,20 +147,20 @@ export function commandHelpMessage(): string {
     "<b>Everyone</b>",
     "<code>/idea</code> - open the guided coin idea wizard",
     "<code>/customca</code> - custom CA prices and tips",
-    "<code>/proposal &lt;id&gt;</code> - view a proposal",
+    "<code>/proposal &lt;id&gt;</code> - view your own proposal (admins: their group's)",
     "<code>/help</code> - show instructions",
     "",
-    "<b>Admins</b>",
-    "<code>/review</code> - show pending ideas",
+    "<b>Admins</b> (of the group the idea came from)",
+    "<code>/review</code> - show this group's pending ideas",
     "<code>/approve &lt;id&gt;</code> - approve an idea",
     "<code>/reject &lt;id&gt; reason</code> - reject an idea",
     "<code>/launchgroup &lt;id&gt;</code> - launch with the group wallet",
-    "<code>/launchme &lt;id&gt;</code> - launch your own Pump.fun proposal with your personal wallet",
-    "<code>/cashback &lt;id&gt; on|off</code> - set Pump.fun cashback before launch",
-    "<code>/setfees &lt;id&gt; none|creator|wallet:bps,...</code> - set Pump.fun fee sharing before launch",
+    "<code>/launchme &lt;id&gt;</code> - launch your own proposal with your personal wallet",
+    "<code>/cashback &lt;id&gt; on|off</code> - set Pump.fun cashback (creator: until approval)",
+    "<code>/setfees &lt;id&gt; none|creator|wallet:bps,...</code> - set Pump.fun fee sharing (creator: until approval)",
     "<code>/feesettings &lt;id&gt;</code> - show Pump.fun fee settings",
     "<code>/launchcheck</code> - check production readiness",
-    "<code>/status</code> - uptime, active launches, recent launch attempts",
+    "<code>/status</code> - configured admins: uptime, active launches, recent launch attempts",
     "<code>/groupwallet</code> - create/show group wallet",
     "<code>/groupbalance</code> - check group wallet balance",
     "<code>/mywallet</code> - create/show your personal launch wallet",

@@ -24,6 +24,8 @@ export interface Proposal extends CoinIdeaInput {
   status: ProposalStatus;
   createdBy: number;
   createdByUsername?: string;
+  /** The chat the idea was submitted in. Missing on ideas from before this was recorded. */
+  chatId?: string;
   createdAt: string;
   approvedBy?: number;
   approvedAt?: string;

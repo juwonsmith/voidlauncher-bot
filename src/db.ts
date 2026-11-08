@@ -242,6 +242,15 @@ async function initializeDatabase(): Promise<void> {
     );
 
     CREATE INDEX IF NOT EXISTS idx_custom_ca_orders_status ON custom_ca_orders(status, proposal_id);
+
+    ALTER TABLE proposals ADD COLUMN IF NOT EXISTS chat_id TEXT;
+    CREATE INDEX IF NOT EXISTS idx_proposals_chat_status ON proposals(chat_id, status, id);
+
+    -- Ideas from before chat_id existed: a custom CA order recorded where its idea was submitted.
+    UPDATE proposals
+      SET chat_id = custom_ca_orders.chat_id
+      FROM custom_ca_orders
+      WHERE proposals.chat_id IS NULL AND custom_ca_orders.proposal_id = proposals.id;
   `);
 }
 
@@ -320,6 +329,7 @@ function mapProposal(row: QueryResultRow): Proposal {
     status: row.status as Proposal["status"],
     createdBy: Number(row.created_by),
     createdByUsername: row.created_by_username ? String(row.created_by_username) : undefined,
+    chatId: row.chat_id === null || row.chat_id === undefined ? undefined : String(row.chat_id),
     createdAt: asIso(row.created_at),
     approvedBy: row.approved_by === null || row.approved_by === undefined ? undefined : Number(row.approved_by),
     approvedAt: row.approved_at ? asIso(row.approved_at) : undefined,
@@ -335,15 +345,16 @@ function mapProposal(row: QueryResultRow): Proposal {
 export async function createProposal(
   idea: CoinIdeaInput,
   createdBy: number,
-  createdByUsername?: string
+  createdByUsername: string | undefined,
+  chatId: string
 ): Promise<Proposal> {
   await databaseReady;
   const result = await pool.query(
     `INSERT INTO proposals (
       launchpad, name, symbol, description, website, telegram, twitter, image,
       dev_buy_sol, dev_buy_eth, pumpfun_cashback, pumpfun_fee_shares, created_by, created_by_username, created_at,
-      custom_ca_position, custom_ca_pattern, custom_ca_fee_sol
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), $15, $16, $17)
+      custom_ca_position, custom_ca_pattern, custom_ca_fee_sol, chat_id
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), $15, $16, $17, $18)
     RETURNING *`,
     [
       idea.launchpad,
@@ -362,7 +373,8 @@ export async function createProposal(
       createdByUsername ?? null,
       idea.customCaPattern ? idea.customCaPosition ?? null : null,
       idea.customCaPattern ?? null,
-      idea.customCaPattern ? idea.customCaFeeSol ?? null : null
+      idea.customCaPattern ? idea.customCaFeeSol ?? null : null,
+      chatId
     ]
   );
   return mapProposal(result.rows[0]);
@@ -392,10 +404,21 @@ export async function getProposal(id: number): Promise<Proposal | undefined> {
   return result.rows[0] ? mapProposal(result.rows[0]) : undefined;
 }
 
-export async function listPendingProposals(limit = 10): Promise<Proposal[]> {
+/** Oldest pending ideas: from one chat, or from everywhere when no chat is given. */
+export async function listPendingProposals(limit = 10, chatId?: string): Promise<Proposal[]> {
   await databaseReady;
-  const result = await pool.query("SELECT * FROM proposals WHERE status = 'pending' ORDER BY id ASC LIMIT $1", [limit]);
+  const result =
+    chatId === undefined
+      ? await pool.query("SELECT * FROM proposals WHERE status = 'pending' ORDER BY id ASC LIMIT $1", [limit])
+      : await pool.query("SELECT * FROM proposals WHERE status = 'pending' AND chat_id = $2 ORDER BY id ASC LIMIT $1", [limit, chatId]);
   return result.rows.map(mapProposal);
+}
+
+/** A group that upgrades to a supergroup gets a new chat id; its ideas stay with it. */
+export async function moveProposalsToChat(fromChatId: string, toChatId: string): Promise<number> {
+  await databaseReady;
+  const result = await pool.query("UPDATE proposals SET chat_id = $2 WHERE chat_id = $1", [fromChatId, toChatId]);
+  return result.rowCount ?? 0;
 }
 
 export async function approveProposal(id: number, adminId: number): Promise<Proposal | undefined> {
@@ -410,7 +433,7 @@ export async function approveProposal(id: number, adminId: number): Promise<Prop
 export async function rejectProposal(id: number, reason: string): Promise<Proposal | undefined> {
   await databaseReady;
   const result = await pool.query(
-    "UPDATE proposals SET status = 'rejected', rejection_reason = $1 WHERE id = $2 AND status = 'pending' RETURNING *",
+    "UPDATE proposals SET status = 'rejected', rejection_reason = $1 WHERE id = $2 AND status IN ('pending', 'approved') RETURNING *",
     [reason, id]
   );
   return result.rows[0] ? mapProposal(result.rows[0]) : getProposal(id);

@@ -11,6 +11,7 @@
     "start": "node dist/index.js",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/launchPolicy.test.ts",
     "db:migrate:sqlite": "npm run build && node scripts/migrate-sqlite-to-postgres.mjs",
     "vanity:worker": "cargo run --release --manifest-path rust/vanity-worker/Cargo.toml",
     "vanity:pump": "node scripts/run-vanity-worker.mjs pump",

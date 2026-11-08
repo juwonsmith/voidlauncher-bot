@@ -25,6 +25,7 @@ import {
   finishLaunchAttempt,
   getProposal,
   listPendingProposals,
+  moveProposalsToChat,
   recentLaunchAttempts,
   recentLaunchJobs,
   markLaunched,
@@ -93,6 +94,19 @@ import {
 import { logError, logInfo } from "./logger.js";
 import { createLaunchJobWorker } from "./launchJobWorker.js";
 import {
+  ADMIN_ONLY,
+  API_LAUNCH_REFUSED,
+  CONFIGURED_ADMIN_ONLY,
+  IDEA_ELSEWHERE,
+  canEditIdeaSettings,
+  canManageIdea,
+  canViewIdea,
+  launchJobRefusal,
+  launchRefusal,
+  type Actor,
+  type LaunchMode
+} from "./launchPolicy.js";
+import {
   customCaFeeSol,
   customCaKeypairProblem,
   describeCustomCa,
@@ -143,6 +157,7 @@ const grinderApi: GrinderApi = {
   submitResult: storeCustomCaResult
 };
 const activeFeeClaims = new Set<string>();
+const SETTINGS_REFUSED = "Only the idea's creator (until it's approved) and its group's admins can edit this.";
 
 type DraftStep =
   | "launchpad"
@@ -175,8 +190,6 @@ interface RejectionDraft {
   proposalId: number;
   promptMessageId?: number;
 }
-
-type LaunchMode = "api" | "group" | "personal";
 
 bot.use(async (ctx, next) => {
   const chatId = ctx.chat?.id ?? "unknown-chat";
@@ -471,11 +484,11 @@ bot.command("idea", async (ctx) => {
     }
 
     const idea = parseIdea(ctx.message.text);
-    const proposal = await createProposal(idea, from.id, from.username);
+    const proposal = await createProposal(idea, from.id, from.username, String(ctx.chat.id));
 
     await ctx.reply(proposalMessage(proposal, "Proposal Submitted"), {
       ...telegramReplyOptions,
-      reply_markup: { inline_keyboard: proposalKeyboard(proposal) }
+      reply_markup: { inline_keyboard: proposalKeyboard(proposal, { apiLaunch: requireAdmin(from.id) }) }
     });
   } catch (error) {
     await ctx.reply(formatError(error, true), telegramReplyOptions);
@@ -553,28 +566,39 @@ bot.on("photo", async (ctx, next) => {
   await safeDeleteWizardInput(ctx, ctx.message.message_id);
 });
 
-bot.command("review", async (ctx) => {
-  if (!(await isBotAdmin(ctx))) return ctx.reply("Admin command only.");
+// A group that upgrades to a supergroup gets a new chat id; its ideas move with it. Only Telegram can send these.
+bot.on("migrate_to_chat_id", async (ctx) => {
+  const moved = await moveProposalsToChat(String(ctx.chat.id), String(ctx.message.migrate_to_chat_id));
+  logInfo("group_migrated", { from: ctx.chat.id, to: ctx.message.migrate_to_chat_id, proposals: moved });
+});
 
-  const proposals = await listPendingProposals();
+bot.on("migrate_from_chat_id", async (ctx) => {
+  const moved = await moveProposalsToChat(String(ctx.message.migrate_from_chat_id), String(ctx.chat.id));
+  logInfo("group_migrated", { from: ctx.message.migrate_from_chat_id, to: ctx.chat.id, proposals: moved });
+});
+
+bot.command("review", async (ctx) => {
+  if (!(await isBotAdmin(ctx))) return ctx.reply(ADMIN_ONLY);
+
+  // In a group, that group's ideas. In a DM, where only configured admins get this far, everyone's.
+  const proposals = await listPendingProposals(10, isGroupChat(ctx) ? String(ctx.chat.id) : undefined);
   if (proposals.length === 0) return ctx.reply("No pending proposals.");
 
   for (const proposal of proposals) {
     await ctx.reply(proposalMessage(proposal, "Pending Review"), {
       ...telegramReplyOptions,
-      reply_markup: { inline_keyboard: proposalKeyboard(proposal) }
+      reply_markup: { inline_keyboard: proposalKeyboard(proposal, { apiLaunch: requireAdmin(ctx.from.id) }) }
     });
   }
 });
 
 bot.command("proposal", async (ctx) => {
-  if (!(await isBotAdmin(ctx))) return ctx.reply("Admin command only.");
-
   const id = parseIdArg(ctx.message.text);
   if (!id) return ctx.reply("Usage: /proposal <proposal_id>");
 
   const proposal = await getProposal(id);
   if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
+  if (!canViewIdea(await actorFrom(ctx), proposal)) return ctx.reply("Only the idea's creator and its group's admins can view it.");
 
   const imageStatus = proposal.image
     ? proposal.image.startsWith("telegram:")
@@ -602,6 +626,7 @@ bot.command("imagetest", async (ctx) => {
 
   const proposal = await getProposal(id);
   if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
+  if (!canManageIdea(await actorFrom(ctx), proposal)) return ctx.reply(IDEA_ELSEWHERE);
 
   try {
     const result = await testLaunchImageFetch(proposal);
@@ -652,6 +677,7 @@ bot.command("localprobe", async (ctx) => {
 
   const proposal = await getProposal(id);
   if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
+  if (!canManageIdea(await actorFrom(ctx), proposal)) return ctx.reply(IDEA_ELSEWHERE);
 
   try {
     const signer = await (
@@ -686,6 +712,7 @@ bot.command("approve", async (ctx) => {
 
   const pendingProposal = await getProposal(id);
   if (!pendingProposal) return ctx.reply(`Proposal #${id} not found.`);
+  if (!canManageIdea(await actorFrom(ctx), pendingProposal)) return ctx.reply(IDEA_ELSEWHERE);
   if (!pendingProposal.image) {
     return ctx.reply(`Proposal #${id} has no image. Reject it or ask for a new proposal with an image.`);
   }
@@ -696,7 +723,7 @@ bot.command("approve", async (ctx) => {
   if (proposal.status !== "approved") return ctx.reply(`Proposal #${id} is ${proposal.status}.`);
   audit(ctx, "proposal_approved", id, { launchpad: proposal.launchpad, devBuySol: proposal.devBuySol ?? config.DEFAULT_DEV_BUY_SOL });
 
-  return ctx.reply(`✅ <b>Approved proposal #${id}</b>\nUse <code>/launch ${id}</code> when ready.`, telegramReplyOptions);
+  return ctx.reply(`✅ <b>Approved proposal #${id}</b>\nUse <code>/launchgroup ${id}</code> in the group when ready.`, telegramReplyOptions);
 });
 
 bot.command("reject", async (ctx) => {
@@ -709,8 +736,14 @@ bot.command("reject", async (ctx) => {
     return ctx.reply("Usage: /reject <proposal_id> <reason>");
   }
 
+  const existing = await getProposal(id);
+  if (!existing) return ctx.reply(`Proposal #${id} not found.`);
+  if (!canManageIdea(await actorFrom(ctx), existing)) return ctx.reply(IDEA_ELSEWHERE);
+  if (existing.status === "rejected") return ctx.reply(`Proposal #${id} is already rejected.`);
+
   const proposal = await rejectProposal(id, reason);
   if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
+  if (proposal.status !== "rejected") return ctx.reply(`Proposal #${id} is ${proposal.status}, so it can't be rejected.`);
   await cancelCustomCaIfRejected(proposal);
   audit(ctx, "proposal_rejected", id, { reason });
 
@@ -718,12 +751,12 @@ bot.command("reject", async (ctx) => {
 });
 
 bot.command("launch", async (ctx) => {
-  if (!(await isBotAdmin(ctx))) return ctx.reply("Admin command only.");
+  if (!requireAdmin(ctx.from.id)) return ctx.reply(API_LAUNCH_REFUSED);
 
   const id = parseIdArg(ctx.message.text);
   if (!id) return ctx.reply("Usage: /launch <proposal_id>");
 
-  await sendLaunchConfirmation(ctx, "api", id);
+  await confirmFromCommand(ctx, "api", id);
 });
 
 bot.command("launchgroup", async (ctx) => {
@@ -735,7 +768,7 @@ bot.command("launchgroup", async (ctx) => {
   const id = parseIdArg(ctx.message.text);
   if (!id) return ctx.reply("Usage: /launchgroup <proposal_id>");
 
-  await sendLaunchConfirmation(ctx, "group", id);
+  await confirmFromCommand(ctx, "group", id);
 });
 
 bot.command("launchme", async (ctx) => {
@@ -744,7 +777,7 @@ bot.command("launchme", async (ctx) => {
   const id = parseIdArg(ctx.message.text);
   if (!id) return ctx.reply("Usage: /launchme <proposal_id>");
 
-  await sendLaunchConfirmation(ctx, "personal", id);
+  await confirmFromCommand(ctx, "personal", id);
 });
 
 bot.command("feesettings", async (ctx) => {
@@ -761,7 +794,7 @@ bot.command("cashback", async (ctx) => {
   if (!Number.isInteger(id) || id <= 0 || !value) return ctx.reply("Usage: /cashback <proposal_id> on|off");
   const proposal = await getProposal(id);
   if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
-  if (!(await canEditProposalSettings(ctx, proposal))) return ctx.reply("Only the proposal creator or an admin can edit this.");
+  if (!(await canEditProposalSettings(ctx, proposal))) return ctx.reply(SETTINGS_REFUSED);
   if (proposal.launchpad !== "pumpfun") return ctx.reply("Cashback only applies to Pump.fun proposals.");
   const enabled = parseOnOff(value);
   const updated = await updateProposalCashback(id, enabled);
@@ -778,7 +811,7 @@ bot.command("setfees", async (ctx) => {
   }
   const proposal = await getProposal(id);
   if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
-  if (!(await canEditProposalSettings(ctx, proposal))) return ctx.reply("Only the proposal creator or an admin can edit this.");
+  if (!(await canEditProposalSettings(ctx, proposal))) return ctx.reply(SETTINGS_REFUSED);
   if (proposal.launchpad !== "pumpfun") return ctx.reply("Fee sharing only applies to Pump.fun proposals.");
   const feeShares = normalizeFeeShareSetting(value);
   const updated = await updateProposalFeeShares(id, feeShares);
@@ -787,7 +820,9 @@ bot.command("setfees", async (ctx) => {
 });
 
 bot.command("launchcheck", async (ctx) => {
-  if (!(await isBotAdmin(ctx))) return ctx.reply("Admin command only.");
+  if (!(await isBotAdmin(ctx))) return ctx.reply(ADMIN_ONLY);
+  // Which credentials the bot holds is for the people who run it, not for every group's admins.
+  const operatorLine = (line: string): string | undefined => (requireAdmin(ctx.from.id) ? line : undefined);
   const groupWallet =
     ctx.chat?.type === "group" || ctx.chat?.type === "supergroup"
       ? await getWalletView("group_portal", String(ctx.chat.id))
@@ -801,34 +836,34 @@ bot.command("launchcheck", async (ctx) => {
     "<b>Launch Readiness</b>",
     "",
     `Mode: <b>${config.DRY_RUN ? "DRY RUN" : "LIVE"}</b>`,
-    `Pump.fun SDK signer: <b>${config.PUMPFUN_SIGNER_PRIVATE_KEY ? "SET" : "MISSING"}</b>`,
-    `PumpPortal API key (Bonk): <b>${config.PUMPPORTAL_API_KEY ? "SET" : "MISSING"}</b>`,
-    `Bags API key: <b>${config.BAGS_API_KEY ? "SET" : "MISSING"}</b>`,
-    `Pinata JWT: <b>${config.PINATA_JWT ? "SET" : "MISSING"}</b>`,
-    `Robinhood RPC: <b>${config.ROBINHOOD_RPC_URL ? "SET" : "MISSING"}</b>`,
+    operatorLine(`Pump.fun SDK signer: <b>${config.PUMPFUN_SIGNER_PRIVATE_KEY ? "SET" : "MISSING"}</b>`),
+    operatorLine(`PumpPortal API key (Bonk): <b>${config.PUMPPORTAL_API_KEY ? "SET" : "MISSING"}</b>`),
+    operatorLine(`Bags API key: <b>${config.BAGS_API_KEY ? "SET" : "MISSING"}</b>`),
+    operatorLine(`Pinata JWT: <b>${config.PINATA_JWT ? "SET" : "MISSING"}</b>`),
+    operatorLine(`Robinhood RPC: <b>${config.ROBINHOOD_RPC_URL ? "SET" : "MISSING"}</b>`),
     `Default dev buy: <b>${config.DEFAULT_DEV_BUY_SOL} SOL</b>`,
     `Default Robinhood initial buy: <b>${config.DEFAULT_DEV_BUY_ETH} ETH</b>`,
     `Slippage: <b>${config.DEFAULT_SLIPPAGE_PERCENT}%</b>`,
     `Priority fee: <b>${config.DEFAULT_PRIORITY_FEE_SOL} SOL</b>`,
     `Platform fee: <b>${config.PLATFORM_FEE_SOL} SOL</b>`,
-    `Treasury wallet: <b>${
+    operatorLine(`Treasury wallet: <b>${
       config.PLATFORM_FEE_SOL > 0 || customCaEnabled ? (config.PLATFORM_TREASURY_WALLET ? "SET" : "MISSING") : "off"
-    }</b>`,
+    }</b>`),
     `Custom CA: <b>${
       customCaEnabled
         ? [...customCaPricing.feesByLength.entries()]
             .sort(([a], [b]) => a - b)
             .map(([length, fee]) => `${length} chars ${fee} SOL`)
             .join(", ")
-        : customCaPricing.feesByLength.size > 0
+        : customCaPricing.feesByLength.size > 0 && requireAdmin(ctx.from.id)
           ? "off (GRINDER_API_TOKEN missing or under 24 characters)"
           : "off"
     }</b>`,
-    `Custom CA orders waiting for grinder: <b>${pendingCustomCaOrders.size}</b>`,
+    operatorLine(`Custom CA orders waiting for grinder: <b>${pendingCustomCaOrders.size}</b>`),
     `Robinhood platform fee: <b>${config.ROBINHOOD_PLATFORM_FEE_ETH} ETH</b>`,
-    `Robinhood treasury wallet: <b>${
+    operatorLine(`Robinhood treasury wallet: <b>${
       config.ROBINHOOD_PLATFORM_FEE_ETH > 0 ? (config.ROBINHOOD_PLATFORM_TREASURY_WALLET ? "SET" : "MISSING") : "off"
-    }</b>`,
+    }</b>`),
     `Max dev buy: <b>${config.MAX_DEV_BUY_SOL > 0 ? `${config.MAX_DEV_BUY_SOL} SOL` : "unlimited"}</b>`,
     `Group daily launch limit: <b>${config.GROUP_DAILY_LAUNCH_LIMIT > 0 ? config.GROUP_DAILY_LAUNCH_LIMIT : "unlimited"}</b>`,
     `User daily launch limit: <b>${config.USER_DAILY_LAUNCH_LIMIT > 0 ? config.USER_DAILY_LAUNCH_LIMIT : "unlimited"}</b>`,
@@ -874,7 +909,8 @@ bot.command("launchcheck", async (ctx) => {
 });
 
 bot.command("status", async (ctx) => {
-  if (!(await isBotAdmin(ctx))) return ctx.reply("Admin command only.");
+  // Lists launches and their errors across every group.
+  if (!requireAdmin(ctx.from.id)) return ctx.reply(CONFIGURED_ADMIN_ONLY);
   const attempts = await recentLaunchAttempts(6);
   const jobs = await recentLaunchJobs(6);
   const uptimeSeconds = Math.floor((Date.now() - startedAt.getTime()) / 1000);
@@ -921,7 +957,8 @@ bot.command("status", async (ctx) => {
 });
 
 bot.command("vanityclean", async (ctx) => {
-  if (!(await isBotAdmin(ctx))) return ctx.reply("Admin command only.");
+  // Changes the mint pool every group shares.
+  if (!requireAdmin(ctx.from.id)) return ctx.reply(CONFIGURED_ADMIN_ONLY);
   if (!config.PUMP_MINT_SUFFIX) return ctx.reply("No PUMP_MINT_SUFFIX configured.");
 
   const count = await quarantineInexactVanityMints(config.PUMP_MINT_SUFFIX);
@@ -945,52 +982,42 @@ bot.action(/^approve:(\d+)$/, async (ctx) => {
     await ctx.answerCbQuery("Proposal not found.");
     return;
   }
+  if (!canManageIdea(await actorFrom(ctx), pendingProposal)) {
+    await safeAnswerCallback(ctx, IDEA_ELSEWHERE);
+    return;
+  }
 
   await safeAnswerCallback(ctx, "Approving...");
   void validateAndApproveFromButton(ctx, id, ctx.from.id);
 });
 
-bot.action(/^launch:(\d+)$/, async (ctx) => {
-  if (!(await isBotAdmin(ctx))) {
-    await safeAnswerCallback(ctx, "Admin command only.");
-    return;
-  }
+bot.action(/^launch:(\d+)$/, (ctx) => confirmFromButton(ctx, "api", Number(ctx.match[1])));
 
-  const id = Number(ctx.match[1]);
-  await safeAnswerCallback(ctx, "Confirm spend first.");
-  await sendLaunchConfirmation(ctx, "api", id);
-});
+bot.action(/^launch_group:(\d+)$/, (ctx) => confirmFromButton(ctx, "group", Number(ctx.match[1])));
 
-bot.action(/^launch_group:(\d+)$/, async (ctx) => {
-  if (!(await isBotAdmin(ctx))) {
-    await safeAnswerCallback(ctx, "Admin command only.");
-    return;
-  }
-
-  await safeAnswerCallback(ctx, "Confirm spend first.");
-  await sendLaunchConfirmation(ctx, "group", Number(ctx.match[1]));
-});
-
-bot.action(/^launch_me:(\d+)$/, async (ctx) => {
-  await safeAnswerCallback(ctx, "Confirm spend first.");
-  await sendLaunchConfirmation(ctx, "personal", Number(ctx.match[1]));
-});
+bot.action(/^launch_me:(\d+)$/, (ctx) => confirmFromButton(ctx, "personal", Number(ctx.match[1])));
 
 bot.action(/^confirm_launch:(api|group|personal):(\d+)$/, async (ctx) => {
   const mode = ctx.match[1] as LaunchMode;
   const id = Number(ctx.match[2]);
-  if (mode !== "personal" && !(await isBotAdmin(ctx))) {
-    await safeAnswerCallback(ctx, "Admin command only.");
-    return;
-  }
 
+  // Checked again here: this button can be pressed by anyone who can see it, and its data can be sent without it.
   const proposal = await getProposal(id);
   if (!proposal) {
     await safeAnswerCallback(ctx, "Proposal not found.");
     return;
   }
+  const refusal = launchRefusal(mode, await actorFrom(ctx), proposal, isGroupChat(ctx));
+  if (refusal) {
+    await safeAnswerCallback(ctx, refusal);
+    return;
+  }
   if (!ctx.chat?.id) {
     await safeAnswerCallback(ctx, "Chat missing.");
+    return;
+  }
+  if (proposal.status !== "approved") {
+    await safeAnswerCallback(ctx, `Proposal #${id} is ${proposal.status}; it must be approved first.`);
     return;
   }
 
@@ -1019,7 +1046,7 @@ bot.action(/^cancel_launch:(\d+)$/, async (ctx) => {
 bot.action(/^cashback_toggle:(\d+)$/, async (ctx) => {
   const proposal = await getProposal(Number(ctx.match[1]));
   if (!proposal) return safeAnswerCallback(ctx, "Proposal not found.");
-  if (!(await canEditProposalSettings(ctx, proposal))) return safeAnswerCallback(ctx, "Creator or admin only.");
+  if (!(await canEditProposalSettings(ctx, proposal))) return safeAnswerCallback(ctx, SETTINGS_REFUSED);
   const updated = await updateProposalCashback(proposal.id, !proposal.pumpfunCashback);
   audit(ctx, "cashback_updated", proposal.id, { enabled: updated?.pumpfunCashback ?? !proposal.pumpfunCashback });
   await safeAnswerCallback(ctx, updated?.pumpfunCashback ? "Cashback enabled." : "Cashback disabled.");
@@ -1029,7 +1056,7 @@ bot.action(/^cashback_toggle:(\d+)$/, async (ctx) => {
 bot.action(/^fees_menu:(\d+)$/, async (ctx) => {
   const proposal = await getProposal(Number(ctx.match[1]));
   if (!proposal) return safeAnswerCallback(ctx, "Proposal not found.");
-  if (!(await canEditProposalSettings(ctx, proposal))) return safeAnswerCallback(ctx, "Creator or admin only.");
+  if (!(await canEditProposalSettings(ctx, proposal))) return safeAnswerCallback(ctx, SETTINGS_REFUSED);
   await safeAnswerCallback(ctx, "Fee settings.");
   await ctx.reply(feeSettingsMessage(proposal), {
     ...telegramReplyOptions,
@@ -1054,7 +1081,7 @@ bot.action(/^fees_menu:(\d+)$/, async (ctx) => {
 bot.action(/^fees_custom_prompt:(\d+)$/, async (ctx) => {
   const proposal = await getProposal(Number(ctx.match[1]));
   if (!proposal) return safeAnswerCallback(ctx, "Proposal not found.");
-  if (!(await canEditProposalSettings(ctx, proposal))) return safeAnswerCallback(ctx, "Creator or admin only.");
+  if (!(await canEditProposalSettings(ctx, proposal))) return safeAnswerCallback(ctx, SETTINGS_REFUSED);
 
   await safeAnswerCallback(ctx, "Send custom split.");
   await ctx.reply(
@@ -1076,7 +1103,7 @@ bot.action(/^fees_custom_prompt:(\d+)$/, async (ctx) => {
 bot.action(/^fees_set:(\d+):(.+)$/, async (ctx) => {
   const proposal = await getProposal(Number(ctx.match[1]));
   if (!proposal) return safeAnswerCallback(ctx, "Proposal not found.");
-  if (!(await canEditProposalSettings(ctx, proposal))) return safeAnswerCallback(ctx, "Creator or admin only.");
+  if (!(await canEditProposalSettings(ctx, proposal))) return safeAnswerCallback(ctx, SETTINGS_REFUSED);
   const updated = await updateProposalFeeShares(proposal.id, normalizeFeeShareSetting(ctx.match[2]));
   audit(ctx, "fee_shares_updated", proposal.id, { feeShares: updated?.pumpfunFeeShares });
   await safeAnswerCallback(ctx, "Fee settings updated.");
@@ -1093,6 +1120,10 @@ bot.action(/^reject_prompt:(\d+)$/, async (ctx) => {
   const proposal = await getProposal(proposalId);
   if (!proposal) {
     await safeAnswerCallback(ctx, "Proposal not found.");
+    return;
+  }
+  if (!canManageIdea(await actorFrom(ctx), proposal)) {
+    await safeAnswerCallback(ctx, IDEA_ELSEWHERE);
     return;
   }
   if (proposal.status !== "pending" && proposal.status !== "approved") {
@@ -1233,7 +1264,7 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
     if (action === "submit") {
       const idea = validateIdea(draft.data);
       if (!ctx.from) throw new Error("I could not identify the sender.");
-      const proposal = await createProposal(idea, ctx.from.id, ctx.from.username);
+      const proposal = await createProposal(idea, ctx.from.id, ctx.from.username, String(ctx.chat?.id ?? ctx.from.id));
       drafts.delete(key);
       const customCa = customCaRequest(proposal);
       if (customCa) {
@@ -1244,7 +1275,7 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
       await ctx.answerCbQuery("Submitted.");
       await ctx.editMessageText(proposalMessage(proposal, "Proposal Submitted"), {
         ...telegramReplyOptions,
-        reply_markup: { inline_keyboard: proposalKeyboard(proposal) }
+        reply_markup: { inline_keyboard: proposalKeyboard(proposal, { apiLaunch: requireAdmin(ctx.from.id) }) }
       });
       if (customCa) {
         await ctx.reply(
@@ -1312,6 +1343,23 @@ async function runApiLaunch(ctx: Context, id: number): Promise<void> {
     await safeDeleteMessage(ctx, progressMessage.message_id, "API launch progress");
     await replyLaunchResult(ctx, result);
   });
+}
+
+async function confirmFromCommand(ctx: Context, mode: LaunchMode, id: number): Promise<void> {
+  const proposal = await getProposal(id);
+  if (!proposal) return void (await ctx.reply(`Proposal #${id} not found.`));
+  const refusal = launchRefusal(mode, await actorFrom(ctx), proposal, isGroupChat(ctx));
+  if (refusal) return void (await ctx.reply(refusal));
+  await sendLaunchConfirmation(ctx, mode, id);
+}
+
+async function confirmFromButton(ctx: Context, mode: LaunchMode, id: number): Promise<void> {
+  const proposal = await getProposal(id);
+  if (!proposal) return void (await safeAnswerCallback(ctx, "Proposal not found."));
+  const refusal = launchRefusal(mode, await actorFrom(ctx), proposal, isGroupChat(ctx));
+  if (refusal) return void (await safeAnswerCallback(ctx, refusal));
+  await safeAnswerCallback(ctx, "Confirm spend first.");
+  await sendLaunchConfirmation(ctx, mode, id);
 }
 
 async function sendLaunchConfirmation(ctx: Context, mode: LaunchMode, id: number): Promise<void> {
@@ -1572,6 +1620,8 @@ async function executeLaunchJob(job: {
     const proposal = await getProposal(job.proposalId);
     if (!proposal) throw new Error(`Proposal #${job.proposalId} not found.`);
     if (proposal.status !== "approved") throw new Error(`Proposal #${job.proposalId} is ${proposal.status}; expected approved.`);
+    const refusal = launchJobRefusal(job, proposal, requireAdmin(job.actorId));
+    if (refusal) throw new Error(refusal);
 
     let payerAddress: string | undefined;
     if (job.mode === "group") {
@@ -2161,7 +2211,7 @@ function normalizeFeeShareSetting(value: string): string | undefined {
 }
 
 async function canEditProposalSettings(ctx: Context, proposal: Proposal): Promise<boolean> {
-  return proposal.createdBy === ctx.from?.id || (await isBotAdmin(ctx));
+  return canEditIdeaSettings(await actorFrom(ctx), proposal);
 }
 
 function feeSettingsMessage(proposal: Proposal): string {
@@ -2266,7 +2316,7 @@ async function validateAndApproveFromButton(ctx: Context, id: number, adminId: n
 
   await ctx.reply(proposalMessage(proposal, "Approved"), {
     ...telegramReplyOptions,
-    reply_markup: { inline_keyboard: proposalKeyboard(proposal) }
+    reply_markup: { inline_keyboard: proposalKeyboard(proposal, { apiLaunch: requireAdmin(adminId) }) }
   });
 }
 
@@ -2676,6 +2726,10 @@ async function applyRejectionText(
     await ctx.reply(`Proposal #${draft.proposalId} not found or cannot be rejected.`);
     return;
   }
+  if (proposal.status !== "rejected") {
+    await ctx.reply(`Proposal #${proposal.id} is ${proposal.status}, so it can't be rejected.`);
+    return;
+  }
   await cancelCustomCaIfRejected(proposal);
   audit(ctx, "proposal_rejected", proposal.id, { reason });
 
@@ -2942,6 +2996,19 @@ function canSkipStep(step: DraftStep): boolean {
     step === "customCa" ||
     step === "customCaText"
   );
+}
+
+function isGroupChat(ctx: Context): boolean {
+  return ctx.chat?.type === "group" || ctx.chat?.type === "supergroup";
+}
+
+async function actorFrom(ctx: Context): Promise<Actor> {
+  return {
+    userId: ctx.from?.id,
+    chatId: ctx.chat?.id === undefined ? undefined : String(ctx.chat.id),
+    isConfiguredAdmin: requireAdmin(ctx.from?.id),
+    isAdminOfThisChat: await isBotAdmin(ctx)
+  };
 }
 
 async function isBotAdmin(ctx: Context): Promise<boolean> {
