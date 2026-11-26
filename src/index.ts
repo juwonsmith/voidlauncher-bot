@@ -25,6 +25,9 @@ import {
   finishLaunchAttempt,
   getProposal,
   listPendingProposals,
+  countOpenCustomCaOrdersByCreator,
+  countPendingProposalsByCreator,
+  failStaleLaunchJobs,
   moveProposalsToChat,
   recentLaunchAttempts,
   recentLaunchJobs,
@@ -97,10 +100,13 @@ import {
   ADMIN_ONLY,
   API_LAUNCH_REFUSED,
   CONFIGURED_ADMIN_ONLY,
-  IDEA_ELSEWHERE,
+  IDEA_PRIVATE,
+  PERSONAL_NEEDS_ACCOUNT,
+  canCancelConfirmation,
   canEditIdeaSettings,
   canManageIdea,
   canViewIdea,
+  ideaRefusal,
   launchJobRefusal,
   launchRefusal,
   type Actor,
@@ -137,8 +143,12 @@ const activeLaunches = new Set<string>();
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 const startedAt = new Date();
 let databaseHealthy = false;
+let shuttingDown = false;
 const launchJobWorker = createLaunchJobWorker({
-  claimNext: () => claimNextLaunchJob(config.LAUNCH_JOB_MAX_ATTEMPTS),
+  claimNext: async () => {
+    await reportInterruptedLaunchJobs();
+    return shuttingDown ? undefined : claimNextLaunchJob(config.LAUNCH_JOB_MAX_ATTEMPTS);
+  },
   execute: executeLaunchJob,
   nextRunAt: () => nextLaunchJobRunAt(config.LAUNCH_JOB_MAX_ATTEMPTS),
   onError: (error) => logError("launch_job_worker_failed", error)
@@ -157,7 +167,12 @@ const grinderApi: GrinderApi = {
   submitResult: storeCustomCaResult
 };
 const activeFeeClaims = new Set<string>();
-const SETTINGS_REFUSED = "Only the idea's creator (until it's approved) and its group's admins can edit this.";
+const SETTINGS_REFUSED = "Only the idea's creator (until it's approved, from a DM or its group) and its group's admins can edit this.";
+const CANCEL_REFUSED = "Only the idea's creator and its group's admins can cancel this.";
+const BUTTON_NOT_ON_MESSAGE = "That button isn't on this message.";
+const DM_IDEA_NOTE = "Ideas sent here are reviewed by the bot's operators. For your group's admins to review it, submit it in the group.";
+const MAX_PENDING_IDEAS_PER_CREATOR = 5;
+const MAX_OPEN_CUSTOM_CA_ORDERS_PER_CREATOR = 2;
 
 type DraftStep =
   | "launchpad"
@@ -184,6 +199,8 @@ interface Draft {
   customFeeWallet?: string;
   customCaPosition?: CustomCaPosition;
   forcedStep?: DraftStep;
+  /** Every message the wizard sent for this draft. Its buttons only work on these. */
+  messageIds: Set<number>;
 }
 
 interface RejectionDraft {
@@ -195,7 +212,9 @@ bot.use(async (ctx, next) => {
   const chatId = ctx.chat?.id ?? "unknown-chat";
   const fromId = ctx.from?.id ?? "unknown-user";
   const text = "message" in ctx.update && "text" in ctx.update.message ? ctx.update.message.text : ctx.updateType;
-  if (isRateLimited(String(chatId), String(fromId))) return;
+  const isGroupMigration =
+    "message" in ctx.update && ("migrate_to_chat_id" in ctx.update.message || "migrate_from_chat_id" in ctx.update.message);
+  if (!isGroupMigration && isRateLimited(String(chatId), String(fromId))) return;
   logInfo("telegram_update", { chatId, fromId, updateType: ctx.updateType, text });
   return next();
 });
@@ -330,6 +349,7 @@ bot.command("rhgroupbalance", async (ctx) => {
 
 bot.command("mywallet", async (ctx) => {
   if (!ctx.from) return ctx.reply("I could not identify you.");
+  if (senderChatOf(ctx)) return ctx.reply(PERSONAL_NEEDS_ACCOUNT);
 
   try {
     const wallet = await getOrCreateWallet("user", String(ctx.from.id));
@@ -341,6 +361,7 @@ bot.command("mywallet", async (ctx) => {
 
 bot.command("mybalance", async (ctx) => {
   if (!ctx.from) return ctx.reply("I could not identify you.");
+  if (senderChatOf(ctx)) return ctx.reply(PERSONAL_NEEDS_ACCOUNT);
 
   const wallet = await getWalletSummary("user", String(ctx.from.id));
   if (!wallet) return ctx.reply("No personal wallet yet. Create one with /mywallet.");
@@ -354,6 +375,7 @@ bot.command("mybalance", async (ctx) => {
 
 bot.command("rhmywallet", async (ctx) => {
   if (!ctx.from) return ctx.reply("I could not identify you.");
+  if (senderChatOf(ctx)) return ctx.reply(PERSONAL_NEEDS_ACCOUNT);
 
   try {
     const wallet = await getOrCreateRobinhoodWallet("user", String(ctx.from.id));
@@ -365,6 +387,7 @@ bot.command("rhmywallet", async (ctx) => {
 
 bot.command("rhmybalance", async (ctx) => {
   if (!ctx.from) return ctx.reply("I could not identify you.");
+  if (senderChatOf(ctx)) return ctx.reply(PERSONAL_NEEDS_ACCOUNT);
 
   const wallet = await getWalletSummary("user_evm", String(ctx.from.id));
   if (!wallet) return ctx.reply("No Robinhood personal wallet yet. Create one with /rhmywallet.");
@@ -436,10 +459,12 @@ bot.command("claimfees", async (ctx) => {
 
 bot.command("claimmyfees", async (ctx) => {
   if (!ctx.from) return ctx.reply("I could not identify you.");
+  if (senderChatOf(ctx)) return ctx.reply(PERSONAL_NEEDS_ACCOUNT);
   await sendCreatorFeeStatus(ctx, { kind: "user", id: String(ctx.from.id) });
 });
 
 bot.action(/^claim_fees:(group|user):(-?\d+)$/, async (ctx) => {
+  if (!pressedButtonIsOnMessage(ctx)) return safeAnswerCallback(ctx, BUTTON_NOT_ON_MESSAGE);
   const scope: FeeClaimScope = { kind: ctx.match[1] as FeeClaimScope["kind"], id: ctx.match[2] };
   if (!(await canClaimFees(ctx, scope))) {
     await safeAnswerCallback(ctx, scope.kind === "group" ? "Admin command only." : "Only the wallet's owner can claim these fees.");
@@ -460,10 +485,11 @@ bot.action(/^claim_fees:(group|user):(-?\d+)$/, async (ctx) => {
   activeFeeClaims.add(lockKey);
   await safeAnswerCallback(ctx, "Claiming...");
   await safeEditMessageText(ctx, "&#9203; <b>Claiming creator fees...</b>\nThis can take a minute.", []);
-  void runFeeClaim(ctx, scope).finally(() => activeFeeClaims.delete(lockKey));
+  inBackground(ctx, "creator_fee_claim_failed", () => runFeeClaim(ctx, scope).finally(() => activeFeeClaims.delete(lockKey)));
 });
 
 bot.action(/^claim_fees_cancel:(group|user):(-?\d+)$/, async (ctx) => {
+  if (!pressedButtonIsOnMessage(ctx)) return safeAnswerCallback(ctx, BUTTON_NOT_ON_MESSAGE);
   const scope: FeeClaimScope = { kind: ctx.match[1] as FeeClaimScope["kind"], id: ctx.match[2] };
   if (!(await canClaimFees(ctx, scope))) {
     await safeAnswerCallback(ctx, "Only whoever can claim these fees can cancel.");
@@ -484,12 +510,11 @@ bot.command("idea", async (ctx) => {
     }
 
     const idea = parseIdea(ctx.message.text);
+    if (!senderChatOf(ctx)) await assertCanSubmitIdea(from.id);
     const proposal = await createProposal(idea, from.id, from.username, String(ctx.chat.id));
 
-    await ctx.reply(proposalMessage(proposal, "Proposal Submitted"), {
-      ...telegramReplyOptions,
-      reply_markup: { inline_keyboard: proposalKeyboard(proposal, { apiLaunch: requireAdmin(from.id) }) }
-    });
+    await replyProposalCard(ctx, proposal, "Proposal Submitted");
+    if (ctx.chat.type === "private" && !requireAdmin(from.id)) await ctx.reply(DM_IDEA_NOTE);
   } catch (error) {
     await ctx.reply(formatError(error, true), telegramReplyOptions);
   }
@@ -567,29 +592,22 @@ bot.on("photo", async (ctx, next) => {
 });
 
 // A group that upgrades to a supergroup gets a new chat id; its ideas move with it. Only Telegram can send these.
-bot.on("migrate_to_chat_id", async (ctx) => {
-  const moved = await moveProposalsToChat(String(ctx.chat.id), String(ctx.message.migrate_to_chat_id));
-  logInfo("group_migrated", { from: ctx.chat.id, to: ctx.message.migrate_to_chat_id, proposals: moved });
-});
+bot.on("migrate_to_chat_id", (ctx) => followGroupMigration(String(ctx.chat.id), String(ctx.message.migrate_to_chat_id)));
 
-bot.on("migrate_from_chat_id", async (ctx) => {
-  const moved = await moveProposalsToChat(String(ctx.message.migrate_from_chat_id), String(ctx.chat.id));
-  logInfo("group_migrated", { from: ctx.message.migrate_from_chat_id, to: ctx.chat.id, proposals: moved });
-});
+bot.on("migrate_from_chat_id", (ctx) => followGroupMigration(String(ctx.message.migrate_from_chat_id), String(ctx.chat.id)));
 
 bot.command("review", async (ctx) => {
   if (!(await isBotAdmin(ctx))) return ctx.reply(ADMIN_ONLY);
 
   // In a group, that group's ideas. In a DM, where only configured admins get this far, everyone's.
-  const proposals = await listPendingProposals(10, isGroupChat(ctx) ? String(ctx.chat.id) : undefined);
+  // One more than shown, to know whether to say there are more.
+  const proposals = await listPendingProposals(11, isGroupChat(ctx) ? String(ctx.chat.id) : undefined);
   if (proposals.length === 0) return ctx.reply("No pending proposals.");
 
-  for (const proposal of proposals) {
-    await ctx.reply(proposalMessage(proposal, "Pending Review"), {
-      ...telegramReplyOptions,
-      reply_markup: { inline_keyboard: proposalKeyboard(proposal, { apiLaunch: requireAdmin(ctx.from.id) }) }
-    });
+  for (const proposal of proposals.slice(0, 10)) {
+    await replyProposalCard(ctx, proposal, "Pending Review");
   }
+  if (proposals.length > 10) await ctx.reply("These are the 10 oldest. Approve or reject them to see more.");
 });
 
 bot.command("proposal", async (ctx) => {
@@ -598,7 +616,7 @@ bot.command("proposal", async (ctx) => {
 
   const proposal = await getProposal(id);
   if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
-  if (!canViewIdea(await actorFrom(ctx), proposal)) return ctx.reply("Only the idea's creator and its group's admins can view it.");
+  if (!canViewIdea(await actorFrom(ctx), proposal)) return ctx.reply(IDEA_PRIVATE);
 
   const imageStatus = proposal.image
     ? proposal.image.startsWith("telegram:")
@@ -626,14 +644,13 @@ bot.command("imagetest", async (ctx) => {
 
   const proposal = await getProposal(id);
   if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
-  if (!canManageIdea(await actorFrom(ctx), proposal)) return ctx.reply(IDEA_ELSEWHERE);
+  if (!canManageIdea(await actorFrom(ctx), proposal)) return ctx.reply(ideaRefusal(proposal));
 
-  try {
+  // Fetching a creator's image can take a while, and updates are handled in batches: don't hold up other chats.
+  inBackground(ctx, "imagetest_failed", async () => {
     const result = await testLaunchImageFetch(proposal);
-    return ctx.reply(`Image fetch OK: ${escapeHtml(result)}`, telegramReplyOptions);
-  } catch (error) {
-    return ctx.reply(formatError(error), telegramReplyOptions);
-  }
+    await ctx.reply(`Image fetch OK: ${escapeHtml(result)}`, telegramReplyOptions);
+  });
 });
 
 bot.command("txcheck", async (ctx) => {
@@ -665,7 +682,8 @@ bot.command("txcheck", async (ctx) => {
 });
 
 bot.command("localprobe", async (ctx) => {
-  if (!(await isBotAdmin(ctx))) return ctx.reply("Admin command only.");
+  // Uploads to the operator's Pinata account before it probes.
+  if (!requireAdmin(ctx.from.id)) return ctx.reply(CONFIGURED_ADMIN_ONLY);
 
   const [, idText, walletMode = "group", amountText] = ctx.message.text.split(/\s+/);
   const id = Number(idText);
@@ -677,7 +695,6 @@ bot.command("localprobe", async (ctx) => {
 
   const proposal = await getProposal(id);
   if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
-  if (!canManageIdea(await actorFrom(ctx), proposal)) return ctx.reply(IDEA_ELSEWHERE);
 
   try {
     const signer = await (
@@ -712,18 +729,25 @@ bot.command("approve", async (ctx) => {
 
   const pendingProposal = await getProposal(id);
   if (!pendingProposal) return ctx.reply(`Proposal #${id} not found.`);
-  if (!canManageIdea(await actorFrom(ctx), pendingProposal)) return ctx.reply(IDEA_ELSEWHERE);
+  if (!canManageIdea(await actorFrom(ctx), pendingProposal)) return ctx.reply(ideaRefusal(pendingProposal));
   if (!pendingProposal.image) {
     return ctx.reply(`Proposal #${id} has no image. Reject it or ask for a new proposal with an image.`);
   }
 
-  await assertApprovalImageValid(pendingProposal);
-  const proposal = await approveProposal(id, ctx.from.id);
-  if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
-  if (proposal.status !== "approved") return ctx.reply(`Proposal #${id} is ${proposal.status}.`);
-  audit(ctx, "proposal_approved", id, { launchpad: proposal.launchpad, devBuySol: proposal.devBuySol ?? config.DEFAULT_DEV_BUY_SOL });
+  // Fetching a creator's image can take a while, and updates are handled in batches: don't hold up other chats.
+  inBackground(ctx, "approve_failed", async () => {
+    await assertApprovalImageValid(pendingProposal);
+    const proposal = await approveProposal(id, ctx.from.id);
+    if (!proposal) return void (await ctx.reply(`Proposal #${id} not found.`));
+    if (proposal.status !== "approved") return void (await ctx.reply(`Proposal #${id} is ${proposal.status}.`));
+    audit(ctx, "proposal_approved", id, { launchpad: proposal.launchpad, devBuySol: proposal.devBuySol ?? config.DEFAULT_DEV_BUY_SOL });
 
-  return ctx.reply(`✅ <b>Approved proposal #${id}</b>\nUse <code>/launchgroup ${id}</code> in the group when ready.`, telegramReplyOptions);
+    const nextStep =
+      ctx.chat.type === "private" && requireAdmin(ctx.from.id)
+        ? `Use <code>/launch ${id}</code> when ready.`
+        : `Use <code>/launchgroup ${id}</code> in the group when ready.`;
+    await ctx.reply([`✅ <b>Approved proposal #${id}</b>`, ...ideaSettingsLines(proposal), nextStep].join("\n"), telegramReplyOptions);
+  });
 });
 
 bot.command("reject", async (ctx) => {
@@ -738,12 +762,12 @@ bot.command("reject", async (ctx) => {
 
   const existing = await getProposal(id);
   if (!existing) return ctx.reply(`Proposal #${id} not found.`);
-  if (!canManageIdea(await actorFrom(ctx), existing)) return ctx.reply(IDEA_ELSEWHERE);
+  if (!canManageIdea(await actorFrom(ctx), existing)) return ctx.reply(ideaRefusal(existing));
   if (existing.status === "rejected") return ctx.reply(`Proposal #${id} is already rejected.`);
 
   const proposal = await rejectProposal(id, reason);
   if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
-  if (proposal.status !== "rejected") return ctx.reply(`Proposal #${id} is ${proposal.status}, so it can't be rejected.`);
+  if (proposal.status !== "rejected") return ctx.reply(notRejectedMessage(proposal));
   await cancelCustomCaIfRejected(proposal);
   audit(ctx, "proposal_rejected", id, { reason });
 
@@ -785,6 +809,7 @@ bot.command("feesettings", async (ctx) => {
   if (!id) return ctx.reply("Usage: /feesettings <proposal_id>");
   const proposal = await getProposal(id);
   if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
+  if (!canViewIdea(await actorFrom(ctx), proposal)) return ctx.reply(IDEA_PRIVATE);
   return ctx.reply(feeSettingsMessage(proposal), telegramReplyOptions);
 });
 
@@ -799,6 +824,7 @@ bot.command("cashback", async (ctx) => {
   const enabled = parseOnOff(value);
   const updated = await updateProposalCashback(id, enabled);
   audit(ctx, "cashback_updated", id, { enabled });
+  await announceSettingsChange(ctx, updated ?? proposal);
   return ctx.reply(feeSettingsMessage(updated ?? proposal), telegramReplyOptions);
 });
 
@@ -813,9 +839,15 @@ bot.command("setfees", async (ctx) => {
   if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
   if (!(await canEditProposalSettings(ctx, proposal))) return ctx.reply(SETTINGS_REFUSED);
   if (proposal.launchpad !== "pumpfun") return ctx.reply("Fee sharing only applies to Pump.fun proposals.");
-  const feeShares = normalizeFeeShareSetting(value);
+  let feeShares: string | undefined;
+  try {
+    feeShares = normalizeFeeShareSetting(value);
+  } catch (error) {
+    return ctx.reply(formatError(error), telegramReplyOptions);
+  }
   const updated = await updateProposalFeeShares(id, feeShares);
   audit(ctx, "fee_shares_updated", id, { feeShares });
+  await announceSettingsChange(ctx, updated ?? proposal);
   return ctx.reply(feeSettingsMessage(updated ?? proposal), telegramReplyOptions);
 });
 
@@ -867,24 +899,24 @@ bot.command("launchcheck", async (ctx) => {
     `Max dev buy: <b>${config.MAX_DEV_BUY_SOL > 0 ? `${config.MAX_DEV_BUY_SOL} SOL` : "unlimited"}</b>`,
     `Group daily launch limit: <b>${config.GROUP_DAILY_LAUNCH_LIMIT > 0 ? config.GROUP_DAILY_LAUNCH_LIMIT : "unlimited"}</b>`,
     `User daily launch limit: <b>${config.USER_DAILY_LAUNCH_LIMIT > 0 ? config.USER_DAILY_LAUNCH_LIMIT : "unlimited"}</b>`,
-    `Rate limit: <b>${config.RATE_LIMIT_MAX_UPDATES} updates / ${Math.round(config.RATE_LIMIT_WINDOW_MS / 1000)}s</b>`,
+    operatorLine(`Rate limit: <b>${config.RATE_LIMIT_MAX_UPDATES} updates / ${Math.round(config.RATE_LIMIT_WINDOW_MS / 1000)}s</b>`),
     `Max image size: <b>${config.MAX_IMAGE_BYTES.toLocaleString()} bytes</b>`,
     `Image dimensions: <b>${config.MIN_IMAGE_DIMENSION}-${config.MAX_IMAGE_DIMENSION}px</b>`,
     `Square image required: <b>${config.REQUIRE_SQUARE_IMAGE ? "yes" : "no"}</b>`,
-    `Launch attempts: <b>${config.LAUNCH_MAX_ATTEMPTS}</b>`,
-    `Require confirmation: <b>${config.REQUIRE_LAUNCH_CONFIRMATION ? "yes" : "no"}</b>`,
-    `Confirmation wait: <b>${config.LAUNCH_CONFIRM_ATTEMPTS} x ${config.LAUNCH_CONFIRM_DELAY_MS}ms</b>`,
-    `Pump.fun mint suffix: <b>${config.PUMP_MINT_SUFFIX || "none"}</b>`,
-    `Bonk mint suffix: <b>${config.BONK_MINT_SUFFIX || "none"}</b>`,
-    `Pump.fun mint pool target: <b>${config.PUMP_MINT_POOL_SIZE.toLocaleString()}</b>`,
-    `Pump.fun mint workers: <b>${config.PUMP_MINT_WORKERS.toLocaleString()}</b>`,
-    config.PUMP_MINT_SUFFIX
+    operatorLine(`Launch attempts: <b>${config.LAUNCH_MAX_ATTEMPTS}</b>`),
+    operatorLine(`Require confirmation: <b>${config.REQUIRE_LAUNCH_CONFIRMATION ? "yes" : "no"}</b>`),
+    operatorLine(`Confirmation wait: <b>${config.LAUNCH_CONFIRM_ATTEMPTS} x ${config.LAUNCH_CONFIRM_DELAY_MS}ms</b>`),
+    operatorLine(`Pump.fun mint suffix: <b>${config.PUMP_MINT_SUFFIX || "none"}</b>`),
+    operatorLine(`Bonk mint suffix: <b>${config.BONK_MINT_SUFFIX || "none"}</b>`),
+    operatorLine(`Pump.fun mint pool target: <b>${config.PUMP_MINT_POOL_SIZE.toLocaleString()}</b>`),
+    operatorLine(`Pump.fun mint workers: <b>${config.PUMP_MINT_WORKERS.toLocaleString()}</b>`),
+    config.PUMP_MINT_SUFFIX && requireAdmin(ctx.from.id)
       ? `Pump.fun vanity mints ready: <b>${(await countAvailableVanityMints(config.PUMP_MINT_SUFFIX)).toLocaleString()}</b>`
       : undefined,
-    config.BONK_MINT_SUFFIX
+    config.BONK_MINT_SUFFIX && requireAdmin(ctx.from.id)
       ? `Bonk vanity mints ready: <b>${(await countAvailableVanityMints(config.BONK_MINT_SUFFIX)).toLocaleString()}</b>`
       : undefined,
-    `Bags mint suffix: <b>${config.BAGS_MINT_SUFFIX || "none"}</b>`,
+    operatorLine(`Bags mint suffix: <b>${config.BAGS_MINT_SUFFIX || "none"}</b>`),
     ctx.chat?.type === "group" || ctx.chat?.type === "supergroup" ? "" : undefined,
     ctx.chat?.type === "group" || ctx.chat?.type === "supergroup"
       ? `<b>Group Wallet</b>: ${groupWallet ? `<code>${escapeHtml(groupWallet.address)}</code>` : "MISSING"}`
@@ -983,12 +1015,12 @@ bot.action(/^approve:(\d+)$/, async (ctx) => {
     return;
   }
   if (!canManageIdea(await actorFrom(ctx), pendingProposal)) {
-    await safeAnswerCallback(ctx, IDEA_ELSEWHERE);
+    await safeAnswerCallback(ctx, ideaRefusal(pendingProposal));
     return;
   }
 
   await safeAnswerCallback(ctx, "Approving...");
-  void validateAndApproveFromButton(ctx, id, ctx.from.id);
+  inBackground(ctx, "approve_failed", () => validateAndApproveFromButton(ctx, id, ctx.from.id));
 });
 
 bot.action(/^launch:(\d+)$/, (ctx) => confirmFromButton(ctx, "api", Number(ctx.match[1])));
@@ -1000,6 +1032,11 @@ bot.action(/^launch_me:(\d+)$/, (ctx) => confirmFromButton(ctx, "personal", Numb
 bot.action(/^confirm_launch:(api|group|personal):(\d+)$/, async (ctx) => {
   const mode = ctx.match[1] as LaunchMode;
   const id = Number(ctx.match[2]);
+  // Only from the spend card itself, so nobody confirms a spend they were never shown.
+  if (!pressedButtonIsOnMessage(ctx)) {
+    await safeAnswerCallback(ctx, BUTTON_NOT_ON_MESSAGE);
+    return;
+  }
 
   // Checked again here: this button can be pressed by anyone who can see it, and its data can be sent without it.
   const proposal = await getProposal(id);
@@ -1017,7 +1054,7 @@ bot.action(/^confirm_launch:(api|group|personal):(\d+)$/, async (ctx) => {
     return;
   }
   if (proposal.status !== "approved") {
-    await safeAnswerCallback(ctx, `Proposal #${id} is ${proposal.status}; it must be approved first.`);
+    await safeAnswerCallback(ctx, proposal.status === "pending" ? `Proposal #${id} must be approved first.` : `Proposal #${id} is ${proposal.status}.`);
     return;
   }
 
@@ -1031,6 +1068,8 @@ bot.action(/^confirm_launch:(api|group|personal):(\d+)$/, async (ctx) => {
   });
   audit(ctx, "launch_job_queued", id, { jobId: job.id, mode });
   await safeAnswerCallback(ctx, `Queued job #${job.id}.`);
+  // The card has done its job: Cancel can't stop this any more, so it shouldn't look like it can.
+  await ctx.editMessageReplyMarkup(undefined).catch(() => undefined);
   await ctx.reply(
     `🧾 <b>Launch queued</b>\nJob: <code>${job.id}</code>\nProposal: <code>${id}</code>\nMode: <b>${escapeHtml(mode)}</b>`,
     telegramReplyOptions
@@ -1039,8 +1078,13 @@ bot.action(/^confirm_launch:(api|group|personal):(\d+)$/, async (ctx) => {
 });
 
 bot.action(/^cancel_launch:(\d+)$/, async (ctx) => {
+  if (!pressedButtonIsOnMessage(ctx)) return safeAnswerCallback(ctx, BUTTON_NOT_ON_MESSAGE);
+  const proposal = await getProposal(Number(ctx.match[1]));
+  if (!proposal) return safeAnswerCallback(ctx, "Proposal not found.");
+  if (!canCancelConfirmation(await actorFrom(ctx), proposal)) return safeAnswerCallback(ctx, CANCEL_REFUSED);
   await safeAnswerCallback(ctx, "Cancelled.");
-  await ctx.reply(`Launch #${Number(ctx.match[1])} cancelled.`);
+  await ctx.editMessageReplyMarkup(undefined).catch(() => undefined);
+  await ctx.reply(`Launch #${proposal.id} cancelled.`);
 });
 
 bot.action(/^cashback_toggle:(\d+)$/, async (ctx) => {
@@ -1049,6 +1093,7 @@ bot.action(/^cashback_toggle:(\d+)$/, async (ctx) => {
   if (!(await canEditProposalSettings(ctx, proposal))) return safeAnswerCallback(ctx, SETTINGS_REFUSED);
   const updated = await updateProposalCashback(proposal.id, !proposal.pumpfunCashback);
   audit(ctx, "cashback_updated", proposal.id, { enabled: updated?.pumpfunCashback ?? !proposal.pumpfunCashback });
+  await announceSettingsChange(ctx, updated ?? proposal);
   await safeAnswerCallback(ctx, updated?.pumpfunCashback ? "Cashback enabled." : "Cashback disabled.");
   await ctx.reply(feeSettingsMessage(updated ?? proposal), telegramReplyOptions);
 });
@@ -1104,8 +1149,15 @@ bot.action(/^fees_set:(\d+):(.+)$/, async (ctx) => {
   const proposal = await getProposal(Number(ctx.match[1]));
   if (!proposal) return safeAnswerCallback(ctx, "Proposal not found.");
   if (!(await canEditProposalSettings(ctx, proposal))) return safeAnswerCallback(ctx, SETTINGS_REFUSED);
-  const updated = await updateProposalFeeShares(proposal.id, normalizeFeeShareSetting(ctx.match[2]));
+  let feeShares: string | undefined;
+  try {
+    feeShares = normalizeFeeShareSetting(ctx.match[2]);
+  } catch (error) {
+    return safeAnswerCallback(ctx, error instanceof Error ? error.message.slice(0, 190) : "That fee split isn't valid.");
+  }
+  const updated = await updateProposalFeeShares(proposal.id, feeShares);
   audit(ctx, "fee_shares_updated", proposal.id, { feeShares: updated?.pumpfunFeeShares });
+  await announceSettingsChange(ctx, updated ?? proposal);
   await safeAnswerCallback(ctx, "Fee settings updated.");
   await ctx.reply(feeSettingsMessage(updated ?? proposal), telegramReplyOptions);
 });
@@ -1123,7 +1175,7 @@ bot.action(/^reject_prompt:(\d+)$/, async (ctx) => {
     return;
   }
   if (!canManageIdea(await actorFrom(ctx), proposal)) {
-    await safeAnswerCallback(ctx, IDEA_ELSEWHERE);
+    await safeAnswerCallback(ctx, ideaRefusal(proposal));
     return;
   }
   if (proposal.status !== "pending" && proposal.status !== "approved") {
@@ -1153,15 +1205,22 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
   const key = draftKey(ctx);
   const draft = key ? drafts.get(key) : undefined;
 
-  if (action === "cancel") {
-    if (key) drafts.delete(key);
-    await ctx.answerCbQuery("Cancelled.");
-    await ctx.editMessageText("❌ <b>Draft cancelled.</b>", telegramReplyOptions);
+  if (!key || !draft) {
+    await ctx.answerCbQuery("Start with /idea.");
     return;
   }
 
-  if (!key || !draft) {
-    await ctx.answerCbQuery("Start with /idea.");
+  // These handlers edit and delete whichever message the press came from, and callback data can be sent on any message.
+  const pressedMessageId = (ctx.callbackQuery.message as { message_id?: number } | undefined)?.message_id;
+  if (pressedMessageId === undefined || !draft.messageIds.has(pressedMessageId)) {
+    await ctx.answerCbQuery("That button isn't part of your current draft. Send /cancel to start over.");
+    return;
+  }
+
+  if (action === "cancel") {
+    drafts.delete(key);
+    await ctx.answerCbQuery("Cancelled.");
+    await ctx.editMessageText("❌ <b>Draft cancelled.</b>", telegramReplyOptions);
     return;
   }
 
@@ -1191,6 +1250,7 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
       const unit = draft.data.launchpad === "robinhood" ? "ETH" : "SOL";
       const prompt = await ctx.reply(`Send any positive ${unit} amount for initial buy. Example: <code>0.2</code>`, telegramReplyOptions);
       draft.promptMessageId = prompt.message_id;
+      draft.messageIds.add(prompt.message_id);
       return;
     }
 
@@ -1264,6 +1324,13 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
     if (action === "submit") {
       const idea = validateIdea(draft.data);
       if (!ctx.from) throw new Error("I could not identify the sender.");
+      await assertCanSubmitIdea(ctx.from.id);
+      if (idea.customCaPattern && !requireAdmin(ctx.from.id)) {
+        const open = await countOpenCustomCaOrdersByCreator(ctx.from.id);
+        if (open >= MAX_OPEN_CUSTOM_CA_ORDERS_PER_CREATOR) {
+          throw new Error(`You already have ${open} custom CAs being generated. Wait for those to finish before ordering another.`);
+        }
+      }
       const proposal = await createProposal(idea, ctx.from.id, ctx.from.username, String(ctx.chat?.id ?? ctx.from.id));
       drafts.delete(key);
       const customCa = customCaRequest(proposal);
@@ -1277,6 +1344,7 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
         ...telegramReplyOptions,
         reply_markup: { inline_keyboard: proposalKeyboard(proposal, { apiLaunch: requireAdmin(ctx.from.id) }) }
       });
+      if (ctx.chat?.type === "private" && !requireAdmin(ctx.from.id)) await ctx.reply(DM_IDEA_NOTE);
       if (customCa) {
         await ctx.reply(
           `&#9203; <b>Generating custom CA for #${proposal.id}</b>\nIt will ${escapeHtml(describeCustomCa(customCa))}. ` +
@@ -1297,7 +1365,7 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
 
 bot.catch((error, ctx) => {
   logError("bot_error", error, { chatId: ctx.chat?.id, fromId: ctx.from?.id, updateType: ctx.updateType });
-  void ctx.reply("Something went wrong. Check the bot logs.");
+  void ctx.reply("Something went wrong. Check the bot logs.").catch((replyError) => logError("bot_error_reply_failed", replyError, { chatId: ctx.chat?.id }));
 });
 
 async function runApiLaunch(ctx: Context, id: number): Promise<void> {
@@ -1343,6 +1411,97 @@ async function runApiLaunch(ctx: Context, id: number): Promise<void> {
     await safeDeleteMessage(ctx, progressMessage.message_id, "API launch progress");
     await replyLaunchResult(ctx, result);
   });
+}
+
+/** Work a handler shouldn't wait for. Whatever goes wrong is logged and told to the chat, never left to kill the process. */
+function inBackground(ctx: Context, label: string, work: () => Promise<unknown>): void {
+  void work().catch(async (error) => {
+    logError(label, error, { chatId: ctx.chat?.id, fromId: ctx.from?.id });
+    await ctx.reply(formatError(error), telegramReplyOptions).catch((replyError) => logError(`${label}_reply`, replyError));
+  });
+}
+
+async function assertCanSubmitIdea(creatorId: number): Promise<void> {
+  if (requireAdmin(creatorId)) return;
+  const pending = await countPendingProposalsByCreator(creatorId);
+  if (pending >= MAX_PENDING_IDEAS_PER_CREATOR) {
+    throw new Error(`You already have ${pending} ideas waiting for review. Wait for those, or ask an admin to reject some.`);
+  }
+}
+
+async function replyProposalCard(ctx: Context, proposal: Proposal, title: string): Promise<void> {
+  const keyboard = proposalKeyboard(proposal, { apiLaunch: requireAdmin(ctx.from?.id) });
+  try {
+    await ctx.reply(proposalMessage(proposal, title), { ...telegramReplyOptions, reply_markup: { inline_keyboard: keyboard } });
+  } catch (error) {
+    // Telegram refuses a whole message over one link button it doesn't accept. Don't let that hide the idea or stop /review.
+    logError("proposal_card_failed", error, { proposalId: proposal.id });
+    const withoutLinks = keyboard.map((row) => row.filter((button) => "callback_data" in button)).filter((row) => row.length > 0);
+    await ctx.reply(proposalMessage(proposal, title), { ...telegramReplyOptions, reply_markup: { inline_keyboard: withoutLinks } });
+  }
+}
+
+async function followGroupMigration(fromChatId: string, toChatId: string): Promise<void> {
+  try {
+    const moved = await moveProposalsToChat(fromChatId, toChatId);
+    logInfo("group_migrated", { from: fromChatId, to: toChatId, proposals: moved });
+  } catch (error) {
+    logError("group_migration_failed", error, { from: fromChatId, to: toChatId });
+  }
+}
+
+/** A stale job is never retried: it may have sent its transaction, and running it again would launch and spend twice. */
+async function reportInterruptedLaunchJobs(): Promise<void> {
+  for (const job of await failStaleLaunchJobs()) {
+    logError("launch_job_interrupted", new Error("Running job went stale"), { jobId: job.id, proposalId: job.proposalId, mode: job.mode });
+    await bot.telegram
+      .sendMessage(
+        job.chatId,
+        [
+          `&#9888; <b>Launch job #${job.id} for #${job.proposalId} was interrupted by a restart.</b>`,
+          "It may or may not have gone through, so the bot won't retry it on its own.",
+          "Check the wallet on Solscan first, and only launch again if nothing went out."
+        ].join("\n"),
+        telegramReplyOptions
+      )
+      .catch((error) => logError("launch_job_interrupted_notice_failed", error, { jobId: job.id }));
+  }
+}
+
+function feeShareLabel(proposal: Proposal): string {
+  if (!proposal.pumpfunFeeShares) return "None";
+  return proposal.pumpfunFeeShares === "creator:10000" ? "Creator 100%" : proposal.pumpfunFeeShares;
+}
+
+function ideaSettingsLines(proposal: Proposal): string[] {
+  if (proposal.launchpad !== "pumpfun") return [];
+  return [`Cashback: <b>${proposal.pumpfunCashback ? "On" : "Off"}</b>`, `Fee sharing: <b>${escapeHtml(feeShareLabel(proposal))}</b>`];
+}
+
+/** An edit made from somewhere else, such as the creator's DM, still shows up where the admins are looking. */
+async function announceSettingsChange(ctx: Context, proposal: Proposal): Promise<void> {
+  if (!proposal.chatId || proposal.chatId === String(ctx.chat?.id)) return;
+  await bot.telegram
+    .sendMessage(proposal.chatId, [`<b>Settings changed on #${proposal.id}</b> (${escapeHtml(proposal.name)})`, ...ideaSettingsLines(proposal)].join("\n"), telegramReplyOptions)
+    .catch((error) => logError("settings_notice_failed", error, { proposalId: proposal.id }));
+}
+
+function notRejectedMessage(proposal: Proposal): string {
+  return proposal.status === "approved"
+    ? `A launch for #${proposal.id} is running, so it can't be rejected.`
+    : `Proposal #${proposal.id} is ${proposal.status}, so it can't be rejected.`;
+}
+
+/**
+ * A modified client can send any button's data on any of the bot's messages. Handlers that spend, or that edit the
+ * pressed message, first check that the message really carries the button.
+ */
+function pressedButtonIsOnMessage(ctx: Context): boolean {
+  const query = ctx.callbackQuery as
+    | { data?: string; message?: { reply_markup?: { inline_keyboard?: { callback_data?: string }[][] } } }
+    | undefined;
+  const rows = query?.message?.reply_markup?.inline_keyboard ?? [];
+  return query?.data !== undefined && rows.some((row) => row.some((button) => button.callback_data === query.data));
 }
 
 async function confirmFromCommand(ctx: Context, mode: LaunchMode, id: number): Promise<void> {
@@ -1413,6 +1572,7 @@ async function sendLaunchConfirmation(ctx: Context, mode: LaunchMode, id: number
       `<b>${escapeHtml(proposal.name)}</b> | <code>$${escapeHtml(proposal.symbol)}</code>`,
       `Mode: <b>${mode === "api" ? "API" : mode === "group" ? "Group Wallet" : "Personal Wallet"}</b>`,
       `Launchpad: <b>${escapeHtml(proposal.launchpad)}</b>`,
+      ...ideaSettingsLines(proposal),
       customCa
         ? `Custom CA: <b>${escapeHtml(describeCustomCa(customCa))}</b> (${customCaStatusLabel(customCaOrder)})`
         : undefined,
@@ -2191,7 +2351,10 @@ function normalizeFeeShareSetting(value: string): string | undefined {
   if (lower === "creator" || lower === "creator:10000") return "creator:10000";
 
   const total = normalized.split(",").reduce((sum, part) => {
-    const [, rawShareText] = part.split(":");
+    const [wallet, rawShareText] = part.split(":");
+    if (wallet.trim().toLowerCase() !== "creator" && !isValidSolanaAddress(wallet.trim())) {
+      throw new Error("Custom fees must use real Solana wallet addresses, or creator.");
+    }
     const rawShare = Number(rawShareText?.replace("%", ""));
     if (!Number.isFinite(rawShare) || rawShare <= 0) throw new Error("Custom fees must be wallet:percent pairs.");
     const bps = rawShare <= 100 ? Math.round(rawShare * 100) : rawShare;
@@ -2215,11 +2378,7 @@ async function canEditProposalSettings(ctx: Context, proposal: Proposal): Promis
 }
 
 function feeSettingsMessage(proposal: Proposal): string {
-  const fees = proposal.pumpfunFeeShares
-    ? proposal.pumpfunFeeShares === "creator:10000"
-      ? "Creator 100%"
-      : proposal.pumpfunFeeShares
-    : "None";
+  const fees = feeShareLabel(proposal);
 
   return [
     `<b>Fee Settings #${proposal.id}</b>`,
@@ -2314,10 +2473,7 @@ async function validateAndApproveFromButton(ctx: Context, id: number, adminId: n
   }
   audit(ctx, "proposal_approved", id, { launchpad: proposal.launchpad, devBuySol: proposal.devBuySol ?? config.DEFAULT_DEV_BUY_SOL });
 
-  await ctx.reply(proposalMessage(proposal, "Approved"), {
-    ...telegramReplyOptions,
-    reply_markup: { inline_keyboard: proposalKeyboard(proposal, { apiLaunch: requireAdmin(adminId) }) }
-  });
+  await replyProposalCard(ctx, proposal, "Approved");
 }
 
 function parseIdArg(text: string): number | undefined {
@@ -2357,7 +2513,7 @@ async function startWizard(ctx: Context, data: Partial<CoinIdeaInput> = {}): Pro
     return;
   }
 
-  const draft: Draft = { data, step: "launchpad" };
+  const draft: Draft = { data, step: "launchpad", messageIds: new Set() };
   drafts.set(key, draft);
   await advanceWizard(ctx, draft);
 }
@@ -2421,9 +2577,13 @@ async function applyWizardText(ctx: Context, draft: Draft, value: string): Promi
 }
 
 function assertUrl(value: string, label: string): void {
+  let protocol = "";
   try {
-    new URL(value);
+    protocol = new URL(value).protocol;
   } catch {
+    // Handled below.
+  }
+  if (protocol !== "https:" && protocol !== "http:") {
     throw new Error(`Send a valid ${label}, including https://, or tap Skip.`);
   }
 }
@@ -2436,12 +2596,14 @@ async function advanceWizard(ctx: Context, draft: Draft, edit = false): Promise<
     const idea = validateIdea(draft.data);
     if (!edit) await safeDeleteMessage(ctx, previousPromptMessageId, "previous wizard prompt");
     draft.promptMessageId = await sendWizardMessage(ctx, wizardPreviewMessage(idea), wizardPreviewKeyboard(), false, edit);
+    if (draft.promptMessageId !== undefined) draft.messageIds.add(draft.promptMessageId);
     return;
   }
 
   const question = wizardQuestion(draft.step, draft);
   if (!edit) await safeDeleteMessage(ctx, previousPromptMessageId, "previous wizard prompt");
   draft.promptMessageId = await sendWizardMessage(ctx, question.text, question.keyboard, question.forceReply, edit);
+  if (draft.promptMessageId !== undefined) draft.messageIds.add(draft.promptMessageId);
 }
 
 function nextDraftStep(draft: Draft): DraftStep {
@@ -2718,6 +2880,14 @@ async function applyRejectionText(
     throw new Error("Rejection reason must be 2-300 characters.");
   }
 
+  // Their rights may have changed since they pressed Reject.
+  const existing = await getProposal(draft.proposalId);
+  if (existing && !canManageIdea(await actorFrom(ctx), existing)) {
+    rejectionDrafts.delete(key);
+    await ctx.reply(ideaRefusal(existing));
+    return;
+  }
+
   const proposal = await rejectProposal(draft.proposalId, reason);
   rejectionDrafts.delete(key);
   await safeDeleteMessage(ctx, draft.promptMessageId, "rejection prompt");
@@ -2727,7 +2897,7 @@ async function applyRejectionText(
     return;
   }
   if (proposal.status !== "rejected") {
-    await ctx.reply(`Proposal #${proposal.id} is ${proposal.status}, so it can't be rejected.`);
+    await ctx.reply(notRejectedMessage(proposal));
     return;
   }
   await cancelCustomCaIfRejected(proposal);
@@ -3002,16 +3172,32 @@ function isGroupChat(ctx: Context): boolean {
   return ctx.chat?.type === "group" || ctx.chat?.type === "supergroup";
 }
 
+/**
+ * Set when a message comes from a stand-in rather than a person: Telegram reports every group's anonymous admins as one
+ * shared fake user, and everyone posting as a channel as another, with the real sender in sender_chat. Button presses
+ * always report the real user, so this only looks at messages.
+ */
+function senderChatOf(ctx: Context): { id: number } | undefined {
+  const update = ctx.update as { message?: { sender_chat?: { id: number } } };
+  return update.message?.sender_chat;
+}
+
 async function actorFrom(ctx: Context): Promise<Actor> {
+  const standIn = Boolean(senderChatOf(ctx));
   return {
-    userId: ctx.from?.id,
+    userId: standIn ? undefined : ctx.from?.id,
     chatId: ctx.chat?.id === undefined ? undefined : String(ctx.chat.id),
-    isConfiguredAdmin: requireAdmin(ctx.from?.id),
+    inPrivateChat: ctx.chat?.type === "private",
+    isConfiguredAdmin: !standIn && requireAdmin(ctx.from?.id),
     isAdminOfThisChat: await isBotAdmin(ctx)
   };
 }
 
 async function isBotAdmin(ctx: Context): Promise<boolean> {
+  const senderChat = senderChatOf(ctx);
+  // sender_chat is the group itself only for that group's anonymous admins.
+  if (senderChat) return config.ALLOW_GROUP_ADMINS && isGroupChat(ctx) && senderChat.id === ctx.chat?.id;
+
   const userId = ctx.from?.id;
   if (requireAdmin(userId)) return true;
   if (!config.ALLOW_GROUP_ADMINS || !userId) return false;
@@ -3074,7 +3260,7 @@ async function runFeeClaim(ctx: Context, scope: FeeClaimScope): Promise<void> {
     await ctx.reply(feeClaimResultMessage(scope, outcomes), telegramReplyOptions);
   } catch (error) {
     logError("creator_fee_claim_failed", error, { scope: scope.kind, scopeId: scope.id });
-    await ctx.reply(formatError(error), telegramReplyOptions);
+    await ctx.reply(formatError(error), telegramReplyOptions).catch((replyError) => logError("creator_fee_claim_reply_failed", replyError));
   }
 }
 
@@ -3144,8 +3330,7 @@ function startHealthServer(): void {
             ok: databaseHealthy,
             database: databaseHealthy ? "connected" : "starting",
             mode: config.DRY_RUN ? "dry-run" : "live",
-            uptimeSeconds: Math.floor((Date.now() - startedAt.getTime()) / 1000),
-            activeLaunches: activeLaunches.size
+            uptimeSeconds: Math.floor((Date.now() - startedAt.getTime()) / 1000)
           })
         );
       })
@@ -3168,6 +3353,8 @@ void startBot().catch((error) => {
   void closeDatabase().finally(() => process.exit(1));
 });
 
+// A stray rejection must not take the bot down for every group, or interrupt a launch in flight.
+process.on("unhandledRejection", (reason) => logError("unhandled_rejection", reason));
 process.once("SIGINT", () => void shutdown("SIGINT"));
 process.once("SIGTERM", () => void shutdown("SIGTERM"));
 
@@ -3188,7 +3375,13 @@ async function startBot(): Promise<void> {
 }
 
 async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
+  shuttingDown = true;
   bot.stop(signal);
+  // A deploy shouldn't cut a launch in half: let it finish and record itself. Render allows about 30 seconds.
+  const deadline = Date.now() + 25_000;
+  while (launchJobWorker.isBusy() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
   await closeDatabase();
 }
 

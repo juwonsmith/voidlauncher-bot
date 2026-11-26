@@ -414,6 +414,24 @@ export async function listPendingProposals(limit = 10, chatId?: string): Promise
   return result.rows.map(mapProposal);
 }
 
+export async function countPendingProposalsByCreator(createdBy: number): Promise<number> {
+  await databaseReady;
+  const result = await pool.query("SELECT COUNT(*)::int AS n FROM proposals WHERE created_by = $1 AND status = 'pending'", [createdBy]);
+  return Number(result.rows[0].n);
+}
+
+/** Custom CA orders still waiting on the grinder. */
+export async function countOpenCustomCaOrdersByCreator(createdBy: number): Promise<number> {
+  await databaseReady;
+  const result = await pool.query(
+    `SELECT COUNT(*)::int AS n FROM custom_ca_orders
+     JOIN proposals ON proposals.id = custom_ca_orders.proposal_id
+     WHERE proposals.created_by = $1 AND custom_ca_orders.status = 'pending'`,
+    [createdBy]
+  );
+  return Number(result.rows[0].n);
+}
+
 /** A group that upgrades to a supergroup gets a new chat id; its ideas stay with it. */
 export async function moveProposalsToChat(fromChatId: string, toChatId: string): Promise<number> {
   await databaseReady;
@@ -433,7 +451,10 @@ export async function approveProposal(id: number, adminId: number): Promise<Prop
 export async function rejectProposal(id: number, reason: string): Promise<Proposal | undefined> {
   await databaseReady;
   const result = await pool.query(
-    "UPDATE proposals SET status = 'rejected', rejection_reason = $1 WHERE id = $2 AND status IN ('pending', 'approved') RETURNING *",
+    `UPDATE proposals SET status = 'rejected', rejection_reason = $1
+     WHERE id = $2 AND status IN ('pending', 'approved')
+       AND NOT EXISTS (SELECT 1 FROM launch_jobs WHERE launch_jobs.proposal_id = proposals.id AND launch_jobs.status = 'running')
+     RETURNING *`,
     [reason, id]
   );
   return result.rows[0] ? mapProposal(result.rows[0]) : getProposal(id);
@@ -704,16 +725,25 @@ async function getActiveLaunchJob(proposalId: number, mode: LaunchJob["mode"]): 
   return result.rows[0] ? mapLaunchJob(result.rows[0]) : undefined;
 }
 
-// A running job older than this is assumed to belong to a crashed process and is requeued.
+// A running job older than this belonged to a process that died. It may already have sent its transaction, and a new
+// attempt would launch a second coin and spend again, so it is never retried: see failStaleLaunchJobs.
 const STALE_LAUNCH_JOB_INTERVAL = "15 minutes";
+export const INTERRUPTED_LAUNCH_JOB = "Interrupted by a restart. It may or may not have gone through.";
+
+export async function failStaleLaunchJobs(): Promise<LaunchJob[]> {
+  await databaseReady;
+  const result = await pool.query(
+    `UPDATE launch_jobs SET status = 'failed', last_error = $1, completed_at = NOW()
+     WHERE status = 'running' AND started_at < NOW() - INTERVAL '${STALE_LAUNCH_JOB_INTERVAL}'
+     RETURNING *`,
+    [INTERRUPTED_LAUNCH_JOB]
+  );
+  return result.rows.map(mapLaunchJob);
+}
 
 export async function claimNextLaunchJob(maxAttempts: number): Promise<LaunchJob | undefined> {
   await databaseReady;
   return withTransaction(async (client) => {
-    await client.query(
-      `UPDATE launch_jobs SET status = 'queued', started_at = NULL
-       WHERE status = 'running' AND started_at < NOW() - INTERVAL '${STALE_LAUNCH_JOB_INTERVAL}'`
-    );
     const result = await client.query(
       `SELECT * FROM launch_jobs
        WHERE status = 'queued' AND run_after <= NOW() AND attempts < $1

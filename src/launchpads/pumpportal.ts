@@ -1,3 +1,4 @@
+import { downloadImage } from "./imageFetch.js";
 import {
   ComputeBudgetProgram,
   Connection,
@@ -1064,7 +1065,7 @@ export async function testLaunchImageFetch(proposal: Proposal): Promise<string> 
     throw new Error("Proposal has no image.");
   }
 
-  const file = await fetchFile(proposal.image, `${proposal.symbol}-image-test`, 2);
+  const file = await downloadImage(proposal.image, `${proposal.symbol}-image-test`, 2);
   return imageValidationSummary(await validateImageFile(file));
 }
 
@@ -1238,7 +1239,7 @@ async function uploadBonkMetadata(proposal: Proposal): Promise<string> {
   }
 
   console.log(`[launch:${proposal.id}] downloading image for Bonk metadata`);
-  const imageFile = await fetchFile(proposal.image, `${proposal.symbol}-image`);
+  const imageFile = await downloadImage(proposal.image, `${proposal.symbol}-image`);
   const validatedImage = await validateImageFile(imageFile);
   const imageFormData = new FormData();
   imageFormData.append("image", validatedImage.file);
@@ -1276,7 +1277,7 @@ async function uploadBonkMetadata(proposal: Proposal): Promise<string> {
 }
 
 async function uploadFileToPinata(url: string, fallbackName: string): Promise<string> {
-  const file = await fetchFile(url, fallbackName);
+  const file = await downloadImage(url, fallbackName);
   const validatedImage = await validateImageFile(file);
   return uploadBlobToPinata(validatedImage.file);
 }
@@ -1300,50 +1301,6 @@ async function uploadBlobToPinata(file: File): Promise<string> {
   }
 
   return `https://ipfs.io/ipfs/${body.data.cid}`;
-}
-
-async function fetchFile(url: string, fallbackName: string, attempts = 5): Promise<File> {
-  console.log(`[image] fetching ${safeUrlLabel(url)}`);
-  const resolvedUrl = url.startsWith("telegram:") ? await resolveTelegramFileUrl(url, attempts) : url;
-  const response = await retryFetch(`image download from ${safeUrlLabel(url)}`, () => fetch(resolvedUrl), attempts);
-
-  if (!response.ok) {
-    throw new Error(`Could not download image from ${safeUrlLabel(url)}: ${response.status} ${response.statusText}`);
-  }
-
-  const contentType = response.headers.get("content-type") ?? "application/octet-stream";
-  const extension = extensionFromContentType(contentType);
-  const blob = await response.blob();
-  return new File([blob], `${fallbackName}${extension}`, { type: contentType });
-}
-
-async function resolveTelegramFileUrl(value: string, attempts = 5): Promise<string> {
-  const fileId = value.slice("telegram:".length);
-  const response = await retryFetch("Telegram getFile request", () =>
-    fetch(
-      `https://api.telegram.org/bot${encodeURIComponent(config.TELEGRAM_BOT_TOKEN)}/getFile?file_id=${encodeURIComponent(
-        fileId
-      )}`
-    )
-  , attempts);
-
-  const body = (await response.json().catch(() => ({}))) as {
-    ok?: boolean;
-    result?: { file_path?: string };
-    description?: string;
-  };
-
-  if (!response.ok || !body.ok || !body.result?.file_path) {
-    throw new Error(body.description ?? `Could not resolve Telegram image: ${response.status} ${response.statusText}`);
-  }
-
-  return `https://api.telegram.org/file/bot${config.TELEGRAM_BOT_TOKEN}/${body.result.file_path}`;
-}
-
-function safeUrlLabel(url: string): string {
-  if (url.startsWith("telegram:")) return "Telegram upload";
-  if (url.includes("api.telegram.org/file/bot")) return "Telegram file URL";
-  return url;
 }
 
 function errorMessage(error: unknown): string {
@@ -1382,10 +1339,3 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function extensionFromContentType(contentType: string): string {
-  if (contentType.includes("png")) return ".png";
-  if (contentType.includes("jpeg") || contentType.includes("jpg")) return ".jpg";
-  if (contentType.includes("gif")) return ".gif";
-  if (contentType.includes("webp")) return ".webp";
-  return "";
-}

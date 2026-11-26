@@ -2,6 +2,8 @@ import { z } from "zod";
 import type { CoinIdeaInput, Launchpad, Proposal } from "./types.js";
 
 const launchpads = new Set<Launchpad>(["pumpfun", "bonk", "bags", "robinhood"]);
+// These become link buttons, and Telegram refuses a whole message over a link it doesn't accept.
+const httpUrl = z.string().url().refine((value) => /^https?:\/\//i.test(value), { message: "Links must start with https:// or http://." });
 
 export const ideaSchema = z.object({
   launchpad: z.enum(["pumpfun", "bonk", "bags", "robinhood"]),
@@ -12,12 +14,12 @@ export const ideaSchema = z.object({
     .max(10)
     .regex(/^[A-Za-z0-9]+$/, "Symbol must be 2-10 letters or numbers."),
   description: z.string().min(10).max(500),
-  website: z.string().url().optional(),
-  telegram: z.string().url().optional(),
-  twitter: z.string().url().optional(),
+  website: httpUrl.optional(),
+  telegram: httpUrl.optional(),
+  twitter: httpUrl.optional(),
   image: z
     .string()
-    .refine((value) => value.startsWith("telegram:") || z.string().url().safeParse(value).success, {
+    .refine((value) => value.startsWith("telegram:") || httpUrl.safeParse(value).success, {
       message: "Image must be a valid URL or Telegram upload."
     })
     .optional(),

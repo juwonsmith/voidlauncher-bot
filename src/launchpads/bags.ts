@@ -1,3 +1,4 @@
+import { downloadImage } from "./imageFetch.js";
 import { BagsSDK } from "@bagsfm/bags-sdk";
 import { Connection, Keypair, PublicKey, VersionedTransaction } from "@solana/web3.js";
 import bs58 from "bs58";
@@ -160,7 +161,7 @@ async function bagsImageInput(image: string, symbol: string): Promise<{
   value: Buffer;
   options: { filename: string; contentType: string };
 }> {
-  const file = await fetchFile(image, `${symbol}-bags-image`);
+  const file = await downloadImage(image, `${symbol}-bags-image`);
   const validated = await validateImageFile(file);
   const buffer = Buffer.from(await validated.file.arrayBuffer());
   return {
@@ -172,43 +173,3 @@ async function bagsImageInput(image: string, symbol: string): Promise<{
   };
 }
 
-async function fetchFile(url: string, fallbackName: string): Promise<File> {
-  const resolvedUrl = url.startsWith("telegram:") ? await resolveTelegramFileUrl(url) : url;
-  const response = await fetch(resolvedUrl);
-  if (!response.ok) {
-    throw new Error(`Could not download image: ${response.status} ${response.statusText}`);
-  }
-
-  const contentType = response.headers.get("content-type") ?? "application/octet-stream";
-  const extension = extensionFromContentType(contentType);
-  const blob = await response.blob();
-  return new File([blob], `${fallbackName}${extension}`, { type: contentType });
-}
-
-async function resolveTelegramFileUrl(value: string): Promise<string> {
-  const fileId = value.slice("telegram:".length);
-  const response = await fetch(
-    `https://api.telegram.org/bot${encodeURIComponent(config.TELEGRAM_BOT_TOKEN)}/getFile?file_id=${encodeURIComponent(
-      fileId
-    )}`
-  );
-  const body = (await response.json().catch(() => ({}))) as {
-    ok?: boolean;
-    result?: { file_path?: string };
-    description?: string;
-  };
-
-  if (!response.ok || !body.ok || !body.result?.file_path) {
-    throw new Error(body.description ?? `Could not resolve Telegram image: ${response.status} ${response.statusText}`);
-  }
-
-  return `https://api.telegram.org/file/bot${config.TELEGRAM_BOT_TOKEN}/${body.result.file_path}`;
-}
-
-function extensionFromContentType(contentType: string): string {
-  if (contentType.includes("png")) return ".png";
-  if (contentType.includes("jpeg") || contentType.includes("jpg")) return ".jpg";
-  if (contentType.includes("webp")) return ".webp";
-  if (contentType.includes("gif")) return ".gif";
-  return "";
-}

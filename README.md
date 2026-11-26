@@ -185,7 +185,7 @@ DevBuySol: 0.01
 ```text
 /review
 /approve 1
-/launch 1
+/launchgroup 1
 ```
 
 ## Launchpad Notes
@@ -268,4 +268,4 @@ Pump.fun mint suffix: pump
 Pump.fun vanity mints ready: 3
 ```
 
-When `PUMP_MINT_SUFFIX=pump`, `/launch` consumes one ready mint from the pool. If the pool is empty, launch fails fast instead of hanging. Keep `PUMP_MINT_SUFFIX=` empty for normal fast random mints.
+When `PUMP_MINT_SUFFIX=pump`, a Pump.fun launch consumes one ready mint from the pool. If the pool is empty, launch fails fast instead of hanging. Keep `PUMP_MINT_SUFFIX=` empty for normal fast random mints.

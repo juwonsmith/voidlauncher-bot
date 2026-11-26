@@ -68,6 +68,12 @@ const envSchema = z.object({
     .default("false")
     .transform((value) => value.toLowerCase() === "true"),
   MAX_IMAGE_BYTES: z.coerce.number().int().positive().default(2_000_000),
+  IMAGE_DOWNLOAD_TIMEOUT_MS: z.coerce.number().int().positive().default(15_000),
+  // Tests only: lets a local fake server stand in for an image host.
+  ALLOW_PRIVATE_IMAGE_URLS: z
+    .string()
+    .default("false")
+    .transform((value) => value.toLowerCase() === "true"),
   MIN_IMAGE_DIMENSION: z.coerce.number().int().positive().default(256),
   MAX_IMAGE_DIMENSION: z.coerce.number().int().positive().default(2048),
   REQUIRE_SQUARE_IMAGE: z
