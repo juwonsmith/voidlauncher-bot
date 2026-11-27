@@ -82,6 +82,7 @@ import {
   wizardQuestionMessage
 } from "./messages.js";
 import { parseIdea, validateIdea } from "./parser.js";
+import { registerDexPaid } from "./dexPaid.js";
 import type { CoinIdeaInput, Launchpad, LaunchResult, Proposal } from "./types.js";
 import {
   exportWalletSecretBase58,
@@ -946,6 +947,10 @@ bot.command("launchcheck", async (ctx) => {
 
   return ctx.reply(lines.join("\n"), telegramReplyOptions);
 });
+
+// /dexpaid and /dexstatus: a group pays DexScreener for a token's profile through Bags. Registered after the idea
+// wizard, so the wizard gets first look at text and photo replies.
+registerDexPaid(bot, { isBotAdmin, inBackground, safeAnswerCallback, audit, formatError });
 
 bot.command("status", async (ctx) => {
   // Lists launches and their errors across every group.
@@ -3606,6 +3611,12 @@ async function setupBotCommands(): Promise<void> {
     { command: "rhmybalance", description: "Check Robinhood personal wallet balance" },
     { command: "claimfees", description: "Claim the group's creator fees" },
     { command: "claimmyfees", description: "Claim your personal creator fees" },
+    ...(config.DEX_ORDERS_ENABLED
+      ? [
+          { command: "dexpaid", description: "Pay DexScreener for a token's profile (admins)" },
+          { command: "dexstatus", description: "Check a token's DexScreener profile" }
+        ]
+      : []),
     { command: "launchme", description: "Launch your own proposal" },
     { command: "feesettings", description: "Show proposal fee settings" },
     { command: "cashback", description: "Set Pump.fun cashback on/off" },

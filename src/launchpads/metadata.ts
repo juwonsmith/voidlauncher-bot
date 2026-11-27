@@ -111,3 +111,12 @@ function errorMessage(error: unknown): string {
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+/**
+ * Puts a DexScreener listing image (a photo sent in Telegram, or a link) on IPFS as it is and returns its public URL.
+ * Listing images follow DexScreener's shapes (a 3:1 banner), not the square launch image rules, so they skip those.
+ */
+export async function uploadListingImage(image: string, name: string): Promise<string> {
+  if (!config.PINATA_JWT) throw new Error("PINATA_JWT is required to put images on IPFS.");
+  return uploadBlobToPinata(await downloadImage(image, name));
+}

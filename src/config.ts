@@ -97,7 +97,18 @@ const envSchema = z.object({
   RENDER: z
     .string()
     .default("false")
-    .transform((value) => value.toLowerCase() === "true")
+    .transform((value) => value.toLowerCase() === "true"),
+  // "Dex paid": group admins buy DexScreener's Enhanced Token Info for a token through Bags, paid from the group wallet.
+  DEX_ORDERS_ENABLED: z
+    .string()
+    .default("false")
+    .transform((value) => value.toLowerCase() === "true"),
+  // The most one order may cost, in USDC. Orders are paid in USDC: Bags' SOL option is a swap the bot can't check.
+  DEX_ORDER_MAX_USDC: z.coerce.number().positive().default(350),
+  // How often paid orders are checked until DexScreener approves or rejects them.
+  DEX_ORDER_POLL_MS: z.coerce.number().int().positive().default(120_000),
+  BAGS_API_URL: z.string().default("https://public-api-v2.bags.fm/api/v1"),
+  DEXSCREENER_API_URL: z.string().default("https://api.dexscreener.com")
 });
 
 export const config = envSchema.parse(process.env);

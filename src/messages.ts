@@ -174,6 +174,14 @@ export function commandHelpMessage(): string {
     "<b>Creator Fees</b>",
     "<code>/claimfees</code> - claim the group wallets' creator fees into those wallets",
     "<code>/claimmyfees</code> - claim your personal wallets' creator fees",
+    ...(config.DEX_ORDERS_ENABLED
+      ? [
+          "",
+          "<b>Dex Paid</b>",
+          "<code>/dexpaid &lt;token&gt;</code> - group admins: pay DexScreener for a token's profile from the group wallet",
+          "<code>/dexstatus &lt;token&gt;</code> - check whether a token is Dex paid"
+        ]
+      : []),
     "",
     "<b>DM Only</b>",
     "<code>/exportgroupwallet</code> - group owners: choose a group you own and export its wallet keys",

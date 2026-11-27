@@ -244,6 +244,29 @@ async function initializeDatabase(): Promise<void> {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_launch_jobs_active_proposal_mode
       ON launch_jobs(proposal_id, mode) WHERE status IN ('queued', 'running');
 
+    -- "Dex paid" orders a group placed through Bags and paid from its wallet. See dexPaid.ts.
+    CREATE TABLE IF NOT EXISTS dex_orders (
+      id BIGSERIAL PRIMARY KEY,
+      token_address TEXT NOT NULL,
+      chat_id TEXT NOT NULL,
+      order_uuid TEXT NOT NULL UNIQUE,
+      payer_address TEXT NOT NULL,
+      recipient_address TEXT NOT NULL,
+      lamports BIGINT NOT NULL,
+      usdc BIGINT NOT NULL DEFAULT 0,
+      price_usdc DOUBLE PRECISION NOT NULL,
+      signature TEXT NOT NULL UNIQUE,
+      last_valid_block_height BIGINT NOT NULL,
+      status TEXT NOT NULL,
+      error TEXT,
+      created_by BIGINT,
+      created_at TIMESTAMPTZ NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_dex_orders_token ON dex_orders(token_address, id);
+    CREATE INDEX IF NOT EXISTS idx_dex_orders_status ON dex_orders(status, id);
+
     ALTER TABLE proposals
       ADD COLUMN IF NOT EXISTS custom_ca_position TEXT,
       ADD COLUMN IF NOT EXISTS custom_ca_pattern TEXT,
@@ -1023,6 +1046,128 @@ function mapVanityMint(row: QueryResultRow): VanityMint {
     address: String(row.address),
     secretKeyBase58: String(row.secret_key_base58)
   };
+}
+
+/**
+ * A "Dex paid" order's life: "sending" once its payment is signed, "unconfirmed" if the bot couldn't tell whether it
+ * landed, "paid" once it did, "submitted" once Bags has the payment, then "approved" or "rejected" by DexScreener.
+ * "failed" means the payment never went through.
+ */
+export type DexOrderStatus = "sending" | "unconfirmed" | "paid" | "submitted" | "approved" | "rejected" | "failed";
+
+export interface DexOrderRecord {
+  id: number;
+  tokenAddress: string;
+  chatId: string;
+  orderUuid: string;
+  payerAddress: string;
+  recipientAddress: string;
+  lamports: bigint;
+  usdc: bigint;
+  priceUsdc: number;
+  signature: string;
+  lastValidBlockHeight: number;
+  status: DexOrderStatus;
+  error?: string;
+  createdBy?: number;
+  createdAt: string;
+}
+
+export type NewDexOrder = Omit<DexOrderRecord, "id" | "status" | "error" | "createdAt">;
+
+function mapDexOrder(row: QueryResultRow): DexOrderRecord {
+  return {
+    id: Number(row.id),
+    tokenAddress: String(row.token_address),
+    chatId: String(row.chat_id),
+    orderUuid: String(row.order_uuid),
+    payerAddress: String(row.payer_address),
+    recipientAddress: String(row.recipient_address),
+    lamports: BigInt(row.lamports),
+    usdc: BigInt(row.usdc),
+    priceUsdc: Number(row.price_usdc),
+    signature: String(row.signature),
+    lastValidBlockHeight: Number(row.last_valid_block_height),
+    status: String(row.status) as DexOrderStatus,
+    error: row.error ? String(row.error) : undefined,
+    createdBy: row.created_by === null || row.created_by === undefined ? undefined : Number(row.created_by),
+    createdAt: asIso(row.created_at)
+  };
+}
+
+/** Recorded once the payment is signed and before it's sent, so a crash can't lose track of money that went out. */
+export async function createDexOrderRecord(order: NewDexOrder): Promise<DexOrderRecord> {
+  await databaseReady;
+  const result = await pool.query(
+    `INSERT INTO dex_orders (
+      token_address, chat_id, order_uuid, payer_address, recipient_address, lamports, usdc, price_usdc, signature,
+      last_valid_block_height, status, created_by, created_at, updated_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'sending', $11, NOW(), NOW()) RETURNING *`,
+    [
+      order.tokenAddress,
+      order.chatId,
+      order.orderUuid,
+      order.payerAddress,
+      order.recipientAddress,
+      order.lamports.toString(),
+      order.usdc.toString(),
+      order.priceUsdc,
+      order.signature,
+      order.lastValidBlockHeight,
+      order.createdBy ?? null
+    ]
+  );
+  return mapDexOrder(result.rows[0]);
+}
+
+export async function setDexOrderStatus(id: number, status: DexOrderStatus, error?: string): Promise<DexOrderRecord | undefined> {
+  await databaseReady;
+  const result = await pool.query("UPDATE dex_orders SET status = $2, error = $3, updated_at = NOW() WHERE id = $1 RETURNING *", [
+    id,
+    status,
+    error ?? null
+  ]);
+  return result.rows[0] ? mapDexOrder(result.rows[0]) : undefined;
+}
+
+/** The token's newest order that's open or went through. Another one would pay twice. */
+export async function findLiveDexOrder(tokenAddress: string): Promise<DexOrderRecord | undefined> {
+  await databaseReady;
+  const result = await pool.query(
+    "SELECT * FROM dex_orders WHERE token_address = $1 AND status NOT IN ('failed', 'rejected') ORDER BY id DESC LIMIT 1",
+    [tokenAddress]
+  );
+  return result.rows[0] ? mapDexOrder(result.rows[0]) : undefined;
+}
+
+export async function findLatestDexOrder(tokenAddress: string): Promise<DexOrderRecord | undefined> {
+  await databaseReady;
+  const result = await pool.query("SELECT * FROM dex_orders WHERE token_address = $1 ORDER BY id DESC LIMIT 1", [tokenAddress]);
+  return result.rows[0] ? mapDexOrder(result.rows[0]) : undefined;
+}
+
+/** Orders still waiting on Solana, Bags or DexScreener. Read once at startup; the bot keeps track in memory after that. */
+export async function listUnsettledDexOrders(): Promise<DexOrderRecord[]> {
+  await databaseReady;
+  const result = await pool.query(
+    `SELECT * FROM dex_orders
+     WHERE status IN ('sending', 'unconfirmed', 'paid', 'submitted') AND created_at > NOW() - INTERVAL '14 days'
+     ORDER BY id`
+  );
+  return result.rows.map(mapDexOrder);
+}
+
+/** The idea this group launched as the given coin, to fill in its DexScreener listing. */
+export async function findLaunchedIdea(mint: string, chatId: string): Promise<Proposal | undefined> {
+  await databaseReady;
+  const result = await pool.query(
+    `SELECT proposals.* FROM proposals
+     JOIN launch_attempts ON launch_attempts.proposal_id = proposals.id
+     WHERE launch_attempts.mint = $1 AND launch_attempts.status = 'success' AND proposals.chat_id = $2
+     ORDER BY launch_attempts.id DESC LIMIT 1`,
+    [mint, chatId]
+  );
+  return result.rows[0] ? mapProposal(result.rows[0]) : undefined;
 }
 
 async function withTransaction<T>(run: (client: PoolClient) => Promise<T>): Promise<T> {

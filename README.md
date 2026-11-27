@@ -110,6 +110,27 @@ What gets claimed:
 
 Network fees come out of the launch wallet, so keep about 0.001 SOL or 0.0005 ETH in it.
 
+Dex paid:
+
+```text
+/dexpaid <token_address>
+/dexstatus <token_address>
+```
+
+`/dexpaid` buys DexScreener's Enhanced Token Info for a Solana token (what traders call "Dex paid": the token's logo, banner, description and links on its DexScreener page), paid from the group's Solana launch wallet. Any Solana token works, whether it launched on Pump.fun, Bonk, Bags or elsewhere, as long as it doesn't have a DexScreener profile yet. Only the group's admins can order, in the group.
+
+1. The bot asks for a description, a square logo, a 3:1 banner (like 1500×500) and links. For a coin the group launched through the bot, the description, logo and links are filled in from the launch, so usually only the banner is new. Photos sent in Telegram are put on IPFS through Pinata, so `PINATA_JWT` is needed for those; https links work as they are.
+2. **Get price** asks Bags, which takes the order and builds the payment. Bags quotes the exact price ($300 in November 2026; DexScreener lists the profile at $299). It's paid in **USDC**, so the group wallet needs the price in USDC plus a little SOL for the network fee. USDC goes to the same wallet address as SOL.
+3. Before showing the price, the bot checks Bags' payment transaction. It may only move USDC from the group wallet to Bags' own USDC account (opening that account if needed), for no more than Bags' quote and `DEX_ORDER_MAX_USDC`, with a capped network fee. Anything else is refused and nothing is signed. Bags can also take SOL, but it builds that payment as a swap the bot can't check this way, so the bot doesn't use it.
+4. **Pay** signs that transaction with the group wallet and sends it once. The bot then tells Bags, and posts in the group when DexScreener approves or rejects the order. `/dexstatus` shows where a token stands.
+
+```env
+DEX_ORDERS_ENABLED=true
+DEX_ORDER_MAX_USDC=350
+```
+
+It needs `BAGS_API_KEY` and is off until `DEX_ORDERS_ENABLED=true`. With `DRY_RUN=true` the bot goes through the steps but asks Bags for nothing and pays nothing.
+
 Per-launch platform fee:
 
 ```env
