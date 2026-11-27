@@ -113,6 +113,26 @@ export interface LaunchJobInput {
   actorUsername?: string;
 }
 
+/** Wallets kept per group, under the group's chat id. */
+export const GROUP_WALLET_SCOPES: StoredWallet["scope"][] = ["group", "group_portal", "group_evm"];
+
+export const GROUP_MOVED =
+  "This group has become a supergroup, so its wallets are with the new group now. Use the bot there.";
+
+/** What moveGroupToChat did. Running it again for the same group finds nothing left to move. */
+export interface GroupMove {
+  /** False when this upgrade had already been recorded: Telegram sends two messages for each, and they can repeat. */
+  firstSeen: boolean;
+  proposals: number;
+  launchJobs: number;
+  launchAttempts: number;
+  customCaOrders: number;
+  /** Now under the new chat id: the same wallets as before. */
+  movedWallets: StoredWallet[];
+  /** Left under the old chat id, untouched, because the new chat already had a wallet for that scope. */
+  keptWallets: StoredWallet[];
+}
+
 async function initializeDatabase(): Promise<void> {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS proposals (
@@ -251,6 +271,15 @@ async function initializeDatabase(): Promise<void> {
       SET chat_id = custom_ca_orders.chat_id
       FROM custom_ca_orders
       WHERE proposals.chat_id IS NULL AND custom_ca_orders.proposal_id = proposals.id;
+
+    -- Groups that became supergroups, and so got a new chat id. See moveGroupToChat.
+    CREATE TABLE IF NOT EXISTS chat_migrations (
+      from_chat_id TEXT PRIMARY KEY,
+      to_chat_id TEXT NOT NULL,
+      migrated_at TIMESTAMPTZ NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_chat_migrations_to ON chat_migrations(to_chat_id);
   `);
 }
 
@@ -297,17 +326,137 @@ export async function createWalletRecord(
   encryptedApiKey?: string
 ): Promise<StoredWallet> {
   await databaseReady;
+  // Never a new group wallet under the id of a group that became a supergroup: nobody could reach it any more.
   const result = await pool.query(
     `INSERT INTO wallets (scope, scope_id, address, encrypted_secret_key, encrypted_api_key, provider, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, NOW())
+     SELECT $1, $2, $3, $4, $5, $6, NOW()
+     WHERE NOT ($1 = ANY($7::text[]) AND EXISTS (SELECT 1 FROM chat_migrations WHERE from_chat_id = $2))
      ON CONFLICT (scope, scope_id) DO NOTHING
      RETURNING *`,
-    [scope, scopeId, address, encryptedSecretKey, encryptedApiKey ?? null, provider]
+    [scope, scopeId, address, encryptedSecretKey, encryptedApiKey ?? null, provider, GROUP_WALLET_SCOPES]
   );
   if (result.rows[0]) return mapWallet(result.rows[0]);
   const existing = await getWallet(scope, scopeId);
-  if (!existing) throw new Error("Failed to read wallet after insert.");
-  return existing;
+  if (existing) return existing;
+  if (GROUP_WALLET_SCOPES.includes(scope) && (await currentGroupChatId(scopeId)) !== scopeId) throw new Error(GROUP_MOVED);
+  throw new Error("Failed to read wallet after insert.");
+}
+
+/**
+ * Follows a group to the new chat id Telegram gave it when it became a supergroup: its wallets, its ideas, its launch
+ * jobs (queued ones would otherwise look for the wallet under the old id), its launch attempts (the group's daily launch
+ * limit counts them) and its custom CA orders (the "ready" notice goes to the order's chat).
+ *
+ * A wallet is never overwritten or deleted, because it may hold funds. When the new chat already has a wallet for a
+ * scope, for example because someone ran /groupwallet there before this ran, that wallet stays the group's launch wallet
+ * and the old one is left as it is under the old chat id. The recorded migration links the two, so the group's owner
+ * can still export the old one and /claimfees still claims its fees (listEarlierGroupWallets).
+ *
+ * Safe to run any number of times, in any order: what has already moved isn't there to move again.
+ */
+export async function moveGroupToChat(fromChatId: string, toChatId: string): Promise<GroupMove> {
+  await databaseReady;
+  if (fromChatId === toChatId) throw new Error(`Chat ${fromChatId} can't move to itself.`);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await withTransaction((client) => moveGroupRows(client, fromChatId, toChatId));
+    } catch (error) {
+      // A wallet was created under the new id while this ran. The next run sees it and leaves the old one where it is.
+      if (!isUniqueViolation(error) || attempt >= 3) throw error;
+    }
+  }
+}
+
+async function moveGroupRows(client: PoolClient, fromChatId: string, toChatId: string): Promise<GroupMove> {
+  const recorded = await client.query(
+    `INSERT INTO chat_migrations (from_chat_id, to_chat_id, migrated_at) VALUES ($1, $2, NOW())
+     ON CONFLICT (from_chat_id) DO NOTHING RETURNING from_chat_id`,
+    [fromChatId, toChatId]
+  );
+  if (!recorded.rows[0]) {
+    const known = await client.query("SELECT to_chat_id FROM chat_migrations WHERE from_chat_id = $1", [fromChatId]);
+    const knownTo = String(known.rows[0]?.to_chat_id);
+    if (knownTo !== toChatId) throw new Error(`Chat ${fromChatId} already moved to ${knownTo}, not ${toChatId}.`);
+  }
+  const onward = await client.query("SELECT to_chat_id FROM chat_migrations WHERE from_chat_id = $1", [toChatId]);
+  if (onward.rows[0]) throw new Error(`Chat ${toChatId} has itself moved to ${onward.rows[0].to_chat_id}.`);
+
+  const move = async (table: string): Promise<number> =>
+    (await client.query(`UPDATE ${table} SET chat_id = $2 WHERE chat_id = $1`, [fromChatId, toChatId])).rowCount ?? 0;
+  const proposals = await move("proposals");
+  const launchJobs = await move("launch_jobs");
+  const launchAttempts = await move("launch_attempts");
+  const customCaOrders = await move("custom_ca_orders");
+
+  const moved = await client.query(
+    `UPDATE wallets SET scope_id = $2
+     WHERE scope = ANY($3::text[]) AND scope_id = $1
+       AND NOT EXISTS (SELECT 1 FROM wallets AS taken WHERE taken.scope = wallets.scope AND taken.scope_id = $2)
+     RETURNING *`,
+    [fromChatId, toChatId, GROUP_WALLET_SCOPES]
+  );
+  const kept = await client.query("SELECT * FROM wallets WHERE scope = ANY($2::text[]) AND scope_id = $1 ORDER BY id", [
+    fromChatId,
+    GROUP_WALLET_SCOPES
+  ]);
+
+  return {
+    firstSeen: Boolean(recorded.rows[0]),
+    proposals,
+    launchJobs,
+    launchAttempts,
+    customCaOrders,
+    movedWallets: moved.rows.map(mapWallet),
+    keptWallets: kept.rows.map(mapWallet)
+  };
+}
+
+/** The chat a group lives in now: the supergroup it became, or the same id. */
+export async function currentGroupChatId(chatId: string): Promise<string> {
+  await databaseReady;
+  const result = await pool.query("SELECT to_chat_id FROM chat_migrations WHERE from_chat_id = $1", [chatId]);
+  return result.rows[0] ? String(result.rows[0].to_chat_id) : chatId;
+}
+
+/** Wallets a group left under its old chat id when it became a supergroup, because it already had new ones. */
+export async function listEarlierGroupWallets(chatId: string, scopes = GROUP_WALLET_SCOPES): Promise<StoredWallet[]> {
+  await databaseReady;
+  const result = await pool.query(
+    `SELECT wallets.* FROM wallets
+     JOIN chat_migrations ON chat_migrations.from_chat_id = wallets.scope_id
+     WHERE chat_migrations.to_chat_id = $1 AND wallets.scope = ANY($2::text[])
+     ORDER BY wallets.id`,
+    [chatId, scopes]
+  );
+  return result.rows.map(mapWallet);
+}
+
+/** Every group with an exportable wallet, by the chat it lives in now, most recent wallet first. */
+export async function listGroupWalletChatIds(): Promise<string[]> {
+  await databaseReady;
+  const result = await pool.query(
+    `SELECT COALESCE(chat_migrations.to_chat_id, wallets.scope_id) AS chat_id, MAX(wallets.created_at) AS newest
+     FROM wallets LEFT JOIN chat_migrations ON chat_migrations.from_chat_id = wallets.scope_id
+     WHERE wallets.scope IN ('group_portal', 'group_evm')
+     GROUP BY 1
+     ORDER BY newest DESC`
+  );
+  return result.rows.map((row) => String(row.chat_id));
+}
+
+/** Group wallets by chat id, leaving out chats already recorded as upgraded: where to look for upgrades the bot missed. */
+export async function listGroupWalletsByChat(): Promise<Map<string, StoredWallet[]>> {
+  await databaseReady;
+  const result = await pool.query(
+    `SELECT * FROM wallets
+     WHERE scope = ANY($1::text[])
+       AND NOT EXISTS (SELECT 1 FROM chat_migrations WHERE chat_migrations.from_chat_id = wallets.scope_id)
+     ORDER BY scope_id, id`,
+    [GROUP_WALLET_SCOPES]
+  );
+  const byChat = new Map<string, StoredWallet[]>();
+  for (const wallet of result.rows.map(mapWallet)) byChat.set(wallet.scopeId, [...(byChat.get(wallet.scopeId) ?? []), wallet]);
+  return byChat;
 }
 
 function mapProposal(row: QueryResultRow): Proposal {

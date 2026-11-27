@@ -1,6 +1,6 @@
 // Creator-fee claiming for the bot's launch wallets. Every launch makes its launch wallet the coin's fee receiver;
 // claiming pulls the fees into that wallet, and the group (or member) moves them on by exporting the wallet's key.
-import { getWallet, listLaunchedMints, type StoredWallet } from "../db.js";
+import { getWallet, listEarlierGroupWallets, listLaunchedMints, type StoredWallet } from "../db.js";
 import { ROBINHOOD_EXPLORER_URL } from "../launchpads/robinhoodChain.js";
 import { escapeHtml } from "../messages.js";
 import { exportWalletSecretBase58, getRobinhoodWalletSecret } from "../wallets.js";
@@ -25,6 +25,8 @@ const LAUNCHPAD_LABELS: Record<FeeLaunchpad, string> = { pumpfun: "Pump.fun", ba
 export interface ChainFeeStatus {
   chain: FeeChain;
   wallet: string;
+  /** A wallet the group kept from before it became a supergroup. */
+  earlier?: boolean;
   sources: Array<{ label: string; amount: bigint }>;
   notes: string[];
   error?: string;
@@ -33,18 +35,28 @@ export interface ChainFeeStatus {
 export interface ChainClaimOutcome {
   chain: FeeChain;
   wallet: string;
+  earlier?: boolean;
   claims: FeeClaimed[];
   errors: string[];
+}
+
+/**
+ * The scope's launch wallets on a chain: its own, then for a group any it kept under its old chat id when it became a
+ * supergroup while it already had a new one. Fees build up for whichever wallet paid for the launch.
+ */
+async function launchWallets(scope: FeeClaimScope, chain: FeeChain): Promise<Array<{ wallet: StoredWallet; earlier: boolean }>> {
+  const storageScope = WALLET_SCOPES[scope.kind][chain];
+  const current = await getWallet(storageScope, scope.id);
+  const earlier = scope.kind === "group" ? await listEarlierGroupWallets(scope.id, [storageScope]) : [];
+  return [...(current ? [{ wallet: current, earlier: false }] : []), ...earlier.map((wallet) => ({ wallet, earlier: true }))];
 }
 
 /** What each of the scope's launch wallets can claim right now. Read-only. */
 export async function checkCreatorFees(scope: FeeClaimScope): Promise<ChainFeeStatus[]> {
   const statuses: ChainFeeStatus[] = [];
 
-  for (const chain of CHAINS) {
-    const wallet = await getWallet(WALLET_SCOPES[scope.kind][chain], scope.id);
-    if (!wallet) continue;
-    const status: ChainFeeStatus = { chain, wallet: wallet.address, sources: [], notes: [] };
+  for (const chain of CHAINS) for (const { wallet, earlier } of await launchWallets(scope, chain)) {
+    const status: ChainFeeStatus = { chain, wallet: wallet.address, earlier, sources: [], notes: [] };
     statuses.push(status);
 
     try {
@@ -71,21 +83,19 @@ export async function checkCreatorFees(scope: FeeClaimScope): Promise<ChainFeeSt
 export async function claimCreatorFees(scope: FeeClaimScope): Promise<ChainClaimOutcome[]> {
   const outcomes: ChainClaimOutcome[] = [];
 
-  for (const chain of CHAINS) {
-    const wallet = await getWallet(WALLET_SCOPES[scope.kind][chain], scope.id);
-    if (!wallet) continue;
-    const outcome: ChainClaimOutcome = { chain, wallet: wallet.address, claims: [], errors: [] };
+  for (const chain of CHAINS) for (const { wallet, earlier } of await launchWallets(scope, chain)) {
+    const outcome: ChainClaimOutcome = { chain, wallet: wallet.address, earlier, claims: [], errors: [] };
     outcomes.push(outcome);
 
     try {
       let run: ClaimRun;
       if (chain === "solana") {
-        const { secretKey } = await exportWalletSecretBase58(WALLET_SCOPES[scope.kind].solana, scope.id);
+        const { secretKey } = await exportWalletSecretBase58(wallet.scope, wallet.scopeId);
         const plan = await planSolanaFeeClaims(wallet.address, await listLaunchedMints(wallet.address, "pumpfun"));
         if (plan.bagsError) outcome.errors.push(`Bags couldn't be checked: ${plan.bagsError}`);
         run = await claimSolanaFees(secretKey, plan);
       } else {
-        const { privateKey } = await getRobinhoodWalletSecret(scope.kind, scope.id);
+        const { privateKey } = await getRobinhoodWalletSecret(scope.kind, wallet.scopeId);
         run = await claimPonsFees(
           privateKey,
           await planPonsFeeClaims(wallet.address, await listLaunchedMints(wallet.address, "robinhood"))
@@ -109,7 +119,7 @@ export function feeStatusMessage(scope: FeeClaimScope, statuses: ChainFeeStatus[
 
   let canClaim = false;
   for (const status of statuses) {
-    lines.push("", `<b>${chainLabel(status.chain)}</b> · launch wallet <code>${shortAddress(status.wallet)}</code>`);
+    lines.push("", `<b>${chainLabel(status.chain)}</b> · ${walletLabel(status)} <code>${shortAddress(status.wallet)}</code>`);
     const found = status.sources.filter((source) => source.amount > 0n);
     for (const source of found) lines.push(`${source.label}: <b>${formatAmount(source.amount, status.chain)}</b>`);
     if (status.error) lines.push(`Couldn't check for fees: ${escapeHtml(status.error)}`);
@@ -136,7 +146,10 @@ export function feeClaimResultMessage(scope: FeeClaimScope, outcomes: ChainClaim
   ];
 
   for (const outcome of outcomes) {
-    lines.push("", `<b>${chainLabel(outcome.chain)}</b> · <code>${escapeHtml(outcome.wallet)}</code>`);
+    lines.push(
+      "",
+      `<b>${chainLabel(outcome.chain)}</b> · ${outcome.earlier ? `${walletLabel(outcome)} ` : ""}<code>${escapeHtml(outcome.wallet)}</code>`
+    );
     for (const claim of outcome.claims) {
       lines.push(
         `${LAUNCHPAD_LABELS[claim.launchpad]}: <b>${formatAmount(claim.amount, outcome.chain)}</b> · ` +
@@ -157,6 +170,10 @@ export function feeClaimResultMessage(scope: FeeClaimScope, outcomes: ChainClaim
     );
   }
   return lines.join("\n");
+}
+
+function walletLabel(wallet: { earlier?: boolean }): string {
+  return wallet.earlier ? "earlier launch wallet (from before the group became a supergroup)" : "launch wallet";
 }
 
 export function chainLabel(chain: FeeChain): string {

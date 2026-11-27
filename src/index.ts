@@ -38,7 +38,13 @@ import {
   updateProposalCashback,
   updateProposalFeeShares,
   assertDatabaseReady,
-  closeDatabase
+  closeDatabase,
+  moveGroupToChat,
+  currentGroupChatId,
+  listEarlierGroupWallets,
+  listGroupWalletChatIds,
+  listGroupWalletsByChat,
+  type GroupMove
 } from "./db.js";
 import {
   checkCreatorFees,
@@ -135,6 +141,7 @@ import {
   type GrinderOrder,
   type GrinderSubmitResult
 } from "./grinderApi.js";
+import { groupMoveNotice, groupMoveSummary, isBasicGroupChatId, upgradedChatIdFrom, walletChainLabel } from "./groupMigration.js";
 
 const bot = new Telegraf(config.TELEGRAM_BOT_TOKEN);
 const drafts = new Map<string, Draft>();
@@ -1002,6 +1009,147 @@ bot.command("vanityclean", async (ctx) => {
   );
 });
 
+// For groups that became supergroups before the bot followed upgrades: their wallets are still under the old chat id,
+// where no command reaches them. Moves happen only once Telegram confirms the upgrade, so a wallet can only ever go to
+// the group it belongs to, whatever ids are typed.
+bot.command("migrategroup", async (ctx) => {
+  if (!requireAdmin(ctx.from.id) || senderChatOf(ctx)) return ctx.reply(CONFIGURED_ADMIN_ONLY);
+  // The answer lists other groups' ids and wallets.
+  if (ctx.chat.type !== "private") return ctx.reply("Use /migrategroup in a DM with the bot.");
+
+  const [, fromChatId, toChatId, ...rest] = ctx.message.text.trim().split(/\s+/);
+  if (!fromChatId) return inBackground(ctx, "migrate_group_scan_failed", () => replyMissedUpgrades(ctx));
+  if (!/^-\d+$/.test(fromChatId) || !/^-\d+$/.test(toChatId ?? "") || rest.length > 0) {
+    return ctx.reply(
+      "Usage: <code>/migrategroup &lt;old_group_id&gt; &lt;new_group_id&gt;</code>, or <code>/migrategroup</code> alone to find groups to move.",
+      telegramReplyOptions
+    );
+  }
+  inBackground(ctx, "migrate_group_failed", () => migrateGroupByHand(ctx, fromChatId, toChatId!));
+});
+
+// The rest of following a group to its supergroup: followGroupMigration runs it when Telegram reports an upgrade.
+
+/** Logs every move and audits the ones that did something. `actor`: the configured admin who moved the group by hand. */
+function recordGroupMove(fromChatId: string, toChatId: string, move: GroupMove, actor?: Context["from"]): void {
+  const details = {
+    from: fromChatId,
+    to: toChatId,
+    by: actor ? "operator" : "telegram",
+    firstSeen: move.firstSeen,
+    proposals: move.proposals,
+    launchJobs: move.launchJobs,
+    launchAttempts: move.launchAttempts,
+    customCaOrders: move.customCaOrders,
+    movedWallets: move.movedWallets.map((wallet) => ({ scope: wallet.scope, address: wallet.address })),
+    keptWallets: move.keptWallets.map((wallet) => ({ scope: wallet.scope, address: wallet.address }))
+  };
+  logInfo("group_migrated", details);
+  const changed = move.proposals + move.launchJobs + move.launchAttempts + move.customCaOrders + move.movedWallets.length > 0;
+  if (!move.firstSeen && !changed) return;
+  void createAuditLog({ action: "group_migrated", actorId: actor?.id, actorUsername: actor?.username, chatId: toChatId, details }).catch(
+    (error) => logError("audit_persist_failed", error, { action: "group_migrated" })
+  );
+}
+
+/** Posts in the group's new chat. The old chat id is dead after an upgrade, so nothing ever goes there. */
+async function tellGroupAboutMove(chatId: string, notice: string | undefined): Promise<void> {
+  if (!notice) return;
+  await bot.telegram
+    .sendMessage(chatId, notice, telegramReplyOptions)
+    .catch((error) => logError("group_migration_notice_failed", error, { chatId }));
+}
+
+/**
+ * Where Telegram says a group went when it became a supergroup, asked by sending the old chat a "typing" action: only
+ * calls that write to a chat get that answer, and a chat action is the quietest of them. In a group that hasn't been
+ * upgraded the bot shows as typing for a moment.
+ */
+async function upgradedGroupTarget(
+  chatId: string
+): Promise<{ to: string } | { to?: undefined; stillGroup: boolean; problem: string }> {
+  try {
+    await bot.telegram.sendChatAction(chatId, "typing");
+    return { stillGroup: true, problem: "Telegram says it's still a normal group" };
+  } catch (error) {
+    const to = upgradedChatIdFrom(error);
+    return to ? { to } : { stillGroup: false, problem: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** /migrategroup <old> <new>: an upgrade the bot missed, moved by hand once Telegram confirms it. */
+async function migrateGroupByHand(ctx: Context, fromChatId: string, toChatId: string): Promise<void> {
+  const upgrade = await upgradedGroupTarget(fromChatId);
+  if (upgrade.to === undefined) {
+    await ctx.reply(
+      `Telegram didn't confirm that <code>${escapeHtml(fromChatId)}</code> became a supergroup ` +
+        `(${escapeHtml(upgrade.problem)}), so nothing was moved.`,
+      telegramReplyOptions
+    );
+    return;
+  }
+  if (upgrade.to !== toChatId) {
+    await ctx.reply(
+      `Telegram says <code>${escapeHtml(fromChatId)}</code> became <code>${escapeHtml(upgrade.to)}</code>, ` +
+        `not <code>${escapeHtml(toChatId)}</code>, so nothing was moved.`,
+      telegramReplyOptions
+    );
+    return;
+  }
+
+  const move = await moveGroupToChat(fromChatId, toChatId);
+  recordGroupMove(fromChatId, toChatId, move, ctx.from);
+  await ctx.reply(groupMoveSummary(fromChatId, toChatId, move), telegramReplyOptions);
+  // The group has been without these wallets since it upgraded, so it hears when they're back.
+  await tellGroupAboutMove(toChatId, groupMoveNotice(move.movedWallets, move.firstSeen ? move.keptWallets : []));
+}
+
+const MAX_UPGRADE_CHECKS = 200;
+const MAX_UPGRADES_LISTED = 20;
+
+/** /migrategroup alone: basic groups that hold wallets and that Telegram says have become supergroups. */
+async function replyMissedUpgrades(ctx: Context): Promise<void> {
+  // Only a basic group can be upgraded, so the wallets of supergroups are left out without asking Telegram.
+  const candidates = [...(await listGroupWalletsByChat())].filter(([chatId]) => isBasicGroupChatId(chatId));
+  if (candidates.length === 0) {
+    await ctx.reply("No basic group holds a wallet, so there's no upgrade to look for.");
+    return;
+  }
+
+  const upgraded: string[] = [];
+  const unclear: string[] = [];
+  let stillGroups = 0;
+  for (const [chatId, wallets] of candidates.slice(0, MAX_UPGRADE_CHECKS)) {
+    const upgrade = await upgradedGroupTarget(chatId);
+    if (upgrade.to !== undefined) {
+      upgraded.push(
+        [
+          `<code>/migrategroup ${escapeHtml(chatId)} ${escapeHtml(upgrade.to)}</code>`,
+          ...wallets.map((wallet) => `${walletChainLabel(wallet.scope)}: <code>${escapeHtml(wallet.address)}</code>`)
+        ].join("\n")
+      );
+    } else if (upgrade.stillGroup) {
+      stillGroups += 1;
+    } else {
+      unclear.push(`<code>${escapeHtml(chatId)}</code>: ${escapeHtml(upgrade.problem.slice(0, 80))}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+
+  const lines = [`<b>Checked ${Math.min(candidates.length, MAX_UPGRADE_CHECKS)} basic groups that hold wallets</b>`];
+  if (upgraded.length > 0) {
+    lines.push("", "These became supergroups and their wallets are still under the old id. Send each command to move them:");
+    for (const entry of upgraded.slice(0, MAX_UPGRADES_LISTED)) lines.push("", entry);
+    if (upgraded.length > MAX_UPGRADES_LISTED) lines.push("", `And ${upgraded.length - MAX_UPGRADES_LISTED} more: run /migrategroup again after these.`);
+  } else {
+    lines.push("", "None of them has become a supergroup.");
+  }
+  if (stillGroups > 0) lines.push("", `Still normal groups: ${stillGroups}.`);
+  if (unclear.length > 0) lines.push("", "Telegram couldn't say for:", ...unclear.slice(0, 10));
+  if (candidates.length > MAX_UPGRADE_CHECKS) lines.push("", `${candidates.length - MAX_UPGRADE_CHECKS} more weren't checked.`);
+  await ctx.reply(lines.join("\n"), telegramReplyOptions);
+}
+
 bot.action(/^approve:(\d+)$/, async (ctx) => {
   if (!(await isBotAdmin(ctx))) {
     await ctx.answerCbQuery("Admin command only.");
@@ -1443,8 +1591,10 @@ async function replyProposalCard(ctx: Context, proposal: Proposal, title: string
 
 async function followGroupMigration(fromChatId: string, toChatId: string): Promise<void> {
   try {
-    const moved = await moveProposalsToChat(fromChatId, toChatId);
-    logInfo("group_migrated", { from: fromChatId, to: toChatId, proposals: moved });
+    const move = await moveGroupToChat(fromChatId, toChatId);
+    recordGroupMove(fromChatId, toChatId, move);
+    // A clean move needs no word: the group has the same wallets as before. Two wallets on one chain does, once.
+    if (move.firstSeen) await tellGroupAboutMove(toChatId, groupMoveNotice([], move.keptWallets));
   } catch (error) {
     logError("group_migration_failed", error, { from: fromChatId, to: toChatId });
   }
@@ -3038,19 +3188,34 @@ function exportAuditDetails(exported: ExportedWallets): Record<string, unknown> 
   };
 }
 
-function walletExportMessage(title: string, exported: ExportedWallets): string {
-  const { solana, robinhood } = exported;
-  const keyLine = (key: string | undefined, error: string | undefined) =>
-    key ? `Private key: <code>${escapeHtml(key)}</code>` : `&#9888; ${escapeHtml(error ?? "The key couldn't be decrypted.")}`;
+/** `earlier`: a group's wallets from before it became a supergroup, kept because it had made new ones by then. */
+function walletExportMessage(title: string, exported: ExportedWallets, earlier: ExportedWallets[] = []): string {
+  const hasKey = [exported, ...earlier].some(({ solana, robinhood }) => solana?.secretKey || robinhood?.privateKey);
   return [
     `<b>${escapeHtml(title)}</b>`,
-    ...(solana?.secretKey || robinhood?.privateKey
+    ...(hasKey
       ? [
           "",
           "<b>Keep this private.</b> Anyone with a private key controls that wallet. Import it into Phantom (Solana) or MetaMask " +
             "(Robinhood Chain) to move funds, then delete this message."
         ]
       : []),
+    ...walletExportLines(exported),
+    ...(earlier.length > 0
+      ? [
+          "",
+          "<b>Earlier wallets</b> from before the group became a supergroup. Launches use the wallets above; these are kept " +
+            "so nothing in them is lost.",
+          ...earlier.flatMap(walletExportLines)
+        ]
+      : [])
+  ].join("\n");
+}
+
+function walletExportLines({ solana, robinhood }: ExportedWallets): string[] {
+  const keyLine = (key: string | undefined, error: string | undefined) =>
+    key ? `Private key: <code>${escapeHtml(key)}</code>` : `&#9888; ${escapeHtml(error ?? "The key couldn't be decrypted.")}`;
+  return [
     ...(solana
       ? [
           "",
@@ -3068,7 +3233,14 @@ function walletExportMessage(title: string, exported: ExportedWallets): string {
           keyLine(robinhood.privateKey, robinhood.error)
         ]
       : [])
-  ].join("\n");
+  ];
+}
+
+/** A group's earlier wallets, left under its old chat id because it had new ones when it became a supergroup. */
+async function exportEarlierGroupWallets(groupId: string, includeApiKey: boolean): Promise<ExportedWallets[]> {
+  const oldIds = new Set((await listEarlierGroupWallets(groupId)).map((wallet) => wallet.scopeId));
+  const exported = await Promise.all([...oldIds].map((oldId) => exportWallets("group", oldId, includeApiKey)));
+  return exported.filter((wallets) => wallets.solana || wallets.robinhood);
 }
 
 /** Only a group's owner may export its wallets. */
@@ -3083,11 +3255,13 @@ async function canExportGroupWallet(userId: number, groupId: string): Promise<bo
   }
 }
 
-/** Groups with wallets that this user may export, labelled with the group's title where Telegram still knows it. */
+/**
+ * Groups with wallets that this user may export, labelled with the group's title where Telegram still knows it. A group
+ * that became a supergroup is listed once, by its new id, which is where Telegram can still say who owns it.
+ */
 async function exportableGroups(userId: number): Promise<Array<{ id: string; label: string }>> {
-  const wallets = [...(await listWallets("group_portal")), ...(await listWallets("group_evm"))];
   const groups: Array<{ id: string; label: string }> = [];
-  for (const groupId of new Set(wallets.map((wallet) => wallet.scopeId))) {
+  for (const groupId of await listGroupWalletChatIds()) {
     if (!(await canExportGroupWallet(userId, groupId))) continue;
     const chat = await bot.telegram.getChat(groupId).catch(() => undefined);
     const title = chat && "title" in chat ? chat.title : undefined;
@@ -3096,20 +3270,28 @@ async function exportableGroups(userId: number): Promise<Array<{ id: string; lab
   return groups;
 }
 
-async function sendGroupWalletExport(ctx: Context, userId: number, groupId: string): Promise<void> {
+async function sendGroupWalletExport(ctx: Context, userId: number, requestedId: string): Promise<void> {
+  // An id or picker button from before the group became a supergroup leads to the group as it is now.
+  const groupId = await currentGroupChatId(requestedId);
   if (!(await canExportGroupWallet(userId, groupId))) {
     await ctx.reply("Only the group's owner can export its wallets, and the bot has to be in the group to check that.");
     return;
   }
 
   try {
-    const exported = await exportWallets("group", groupId, requireAdmin(userId));
-    if (!exported.solana && !exported.robinhood) {
+    const includeApiKey = requireAdmin(userId);
+    const exported = await exportWallets("group", groupId, includeApiKey);
+    const earlier = await exportEarlierGroupWallets(groupId, includeApiKey);
+    if (!exported.solana && !exported.robinhood && earlier.length === 0) {
       await ctx.reply("That group has no wallets yet.");
       return;
     }
-    audit(ctx, "wallet_export_group", undefined, { groupId, ...exportAuditDetails(exported) });
-    await ctx.reply(walletExportMessage(`Group wallets for ${groupId}`, exported), telegramReplyOptions);
+    audit(ctx, "wallet_export_group", undefined, {
+      groupId,
+      ...exportAuditDetails(exported),
+      ...(earlier.length > 0 ? { earlier: earlier.map(exportAuditDetails) } : {})
+    });
+    await ctx.reply(walletExportMessage(`Group wallets for ${groupId}`, exported, earlier), telegramReplyOptions);
   } catch (error) {
     await ctx.reply(formatError(error), telegramReplyOptions);
   }

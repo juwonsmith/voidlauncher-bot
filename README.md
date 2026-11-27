@@ -65,6 +65,21 @@ Wallet private keys can be exported only in DM with the bot:
 
 Never run exports in a shared screen/session. Anyone with the private key can drain the wallet.
 
+When a group becomes a supergroup:
+
+Telegram does this on its own, for example when a group gets a public link, and gives the group a new chat id. The bot keeps a group's wallets under its chat id, so when Telegram tells it about the upgrade it moves everything the group owns to the new id: its wallets, its ideas, its launch jobs (including any still queued), its launch history (which the group's daily launch limit counts) and its custom CA orders. Nothing changes for the group, and an old group id or picker button for `/exportgroupwallet` leads to the group as it is now.
+
+A wallet is never overwritten or deleted. If the supergroup already has a wallet on a chain when the upgrade reaches the bot, for example because an admin ran `/groupwallet` there first, that newer wallet stays the group's launch wallet. The old one is kept as it was under the old id. The group is told once. The owner's `/exportgroupwallet` lists it under "Earlier wallets", and `/claimfees` claims its creator fees too.
+
+Groups that upgraded before the bot did this still have their wallets under the old id, where no command reaches them. A configured admin can move them in a DM with the bot:
+
+```text
+/migrategroup
+/migrategroup <old_group_id> <new_group_id>
+```
+
+`/migrategroup` on its own checks every basic group that still holds a wallet, asks Telegram which ones became supergroups, and lists the command that moves each. The bot only moves a group once Telegram confirms that the old id became the new one, so a typo can't hand a wallet to another group. Telegram only gives that answer to the bot sending something, so a group that's still a normal group sees the bot "typing" for a moment.
+
 Wallet-funded launches:
 
 ```text

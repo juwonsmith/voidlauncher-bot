@@ -68,3 +68,7 @@ pm2 restart voidlauncher
 Set `DATABASE_URL` to a persistent Postgres connection string. The bot creates and upgrades its schema during startup. To copy a previous local SQLite database into Postgres, stop the bot and run `npm run db:migrate:sqlite` once with both `DATABASE_PATH` and `DATABASE_URL` configured.
 
 Do not run multiple Telegram polling processes with the same token. If scaling horizontally, move Telegram to webhooks behind HTTPS and let only the queue workers scale separately.
+
+## Groups That Became Supergroups
+
+A group that Telegram upgrades to a supergroup gets a new chat id, and the bot moves its wallets, ideas, launch jobs and launch history to it (`chat_migrations` records each upgrade). Groups that upgraded before the bot did this still have their wallets under the old id. After deploying, DM the bot `/migrategroup` as a configured admin: it lists the groups Telegram says were upgraded, with the command that moves each one.
