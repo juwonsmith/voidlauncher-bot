@@ -53,7 +53,8 @@ import {
   feeStatusMessage,
   type FeeClaimScope
 } from "./feeClaims/index.js";
-import { launchOnRobinhood, launchProposal, readRobinhoodLaunchFeeEth, robinhoodLaunchpadName } from "./launchpads/index.js";
+import { launchOnEvm, launchProposal, readRobinhoodLaunchFeeEth, robinhoodLaunchpadName } from "./launchpads/index.js";
+import { elysiumEnabled, elysiumLaunchProblems, elysiumMinimumHype, getHypeBalance, planElysiumLaunch } from "./launchpads/elysium.js";
 import { launchWithBags } from "./launchpads/bags.js";
 import {
   launchWithPumpFunSdk,
@@ -83,7 +84,7 @@ import {
 } from "./messages.js";
 import { parseIdea, validateIdea } from "./parser.js";
 import { registerDexPaid } from "./dexPaid.js";
-import type { CoinIdeaInput, Launchpad, LaunchResult, Proposal } from "./types.js";
+import { evmNativeSymbol, isEvmLaunchpad, type CoinIdeaInput, type Launchpad, type LaunchResult, type Proposal } from "./types.js";
 import {
   exportWalletSecretBase58,
   exportPumpPortalWallet,
@@ -198,6 +199,8 @@ type DraftStep =
   | "feeSharePercent"
   | "customCa"
   | "customCaText"
+  | "pair"
+  | "rewards"
   | "preview";
 
 interface Draft {
@@ -404,6 +407,33 @@ bot.command("rhmybalance", async (ctx) => {
     await replyWallet(ctx, "Robinhood Personal Wallet", await withEthBalance(wallet));
   } catch (error) {
     await replyWallet(ctx, "Robinhood Personal Wallet", withBalanceError(wallet, error));
+  }
+});
+
+// Elysium uses the same EVM key as Robinhood Chain, so these show that wallet with its HYPE balance on Elysium.
+bot.command("elygroupwallet", async (ctx) => {
+  if (ctx.chat?.type !== "group" && ctx.chat?.type !== "supergroup") {
+    return ctx.reply("Use this command inside a Telegram group.");
+  }
+  if (!(await isBotAdmin(ctx))) return ctx.reply("Admin command only.");
+
+  try {
+    const wallet = await getOrCreateRobinhoodWallet("group", String(ctx.chat.id));
+    await replyWallet(ctx, "Elysium Group Wallet", await withHypeBalance(wallet).catch((error) => withBalanceError(wallet, error)));
+  } catch (error) {
+    return ctx.reply(formatError(error), telegramReplyOptions);
+  }
+});
+
+bot.command("elymywallet", async (ctx) => {
+  if (!ctx.from) return ctx.reply("I could not identify you.");
+  if (senderChatOf(ctx)) return ctx.reply(PERSONAL_NEEDS_ACCOUNT);
+
+  try {
+    const wallet = await getOrCreateRobinhoodWallet("user", String(ctx.from.id));
+    await replyWallet(ctx, "Elysium Personal Wallet", await withHypeBalance(wallet).catch((error) => withBalanceError(wallet, error)));
+  } catch (error) {
+    return ctx.reply(formatError(error), telegramReplyOptions);
   }
 });
 
@@ -883,6 +913,10 @@ bot.command("launchcheck", async (ctx) => {
     operatorLine(`Robinhood RPC: <b>${config.ROBINHOOD_RPC_URL ? "SET" : "MISSING"}</b>`),
     `Default dev buy: <b>${config.DEFAULT_DEV_BUY_SOL} SOL</b>`,
     `Default Robinhood initial buy: <b>${config.DEFAULT_DEV_BUY_ETH} ETH</b>`,
+    `Elysium launchpad: <b>${elysiumEnabled() ? "on" : "off (ELYSIUM_FACTORY / ELYSIUM_ROUTER not set)"}</b>`,
+    elysiumEnabled()
+      ? `Elysium defaults: <b>${config.DEFAULT_DEV_BUY_HYPE} HYPE</b> initial buy, <b>$${config.ELYSIUM_START_FDV_USD.toLocaleString("en-US")}</b> start market cap, <b>${config.ELYSIUM_HOLDER_REWARD_BPS / 100}%</b> holder rewards, <b>${config.ELYSIUM_CREATOR_FEE_BPS / 100}%</b> creator fee`
+      : undefined,
     `Slippage: <b>${config.DEFAULT_SLIPPAGE_PERCENT}%</b>`,
     `Priority fee: <b>${config.DEFAULT_PRIORITY_FEE_SOL} SOL</b>`,
     `Platform fee: <b>${config.PLATFORM_FEE_SOL} SOL</b>`,
@@ -935,7 +969,7 @@ bot.command("launchcheck", async (ctx) => {
         : undefined
       : `Group wallet balance: <b>${groupWallet.balanceSol.toFixed(6)} SOL</b>`,
     ctx.chat?.type === "group" || ctx.chat?.type === "supergroup"
-      ? `<b>Robinhood Group Wallet</b>: ${
+      ? `<b>EVM Group Wallet (Robinhood + Elysium)</b>: ${
           robinhoodGroupWallet ? `<code>${escapeHtml(robinhoodGroupWallet.address)}</code>` : "MISSING"
         }`
       : undefined,
@@ -1380,7 +1414,7 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
   try {
     if (action.startsWith("launchpad:")) {
       const launchpad = action.split(":")[1];
-      if (launchpad !== "pumpfun" && launchpad !== "bonk" && launchpad !== "bags" && launchpad !== "robinhood") {
+      if (launchpad !== "pumpfun" && launchpad !== "bonk" && launchpad !== "bags" && launchpad !== "robinhood" && launchpad !== "elysium") {
         throw new Error("Invalid launchpad.");
       }
       draft.data.launchpad = launchpad;
@@ -1391,7 +1425,7 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
 
     if (action.startsWith("devbuy:")) {
       const amount = Number(action.split(":")[1]);
-      if (draft.data.launchpad === "robinhood") draft.data.devBuyEth = amount;
+      if (isEvmLaunchpad(draft.data.launchpad)) draft.data.devBuyEth = amount;
       else draft.data.devBuySol = amount;
       await ctx.answerCbQuery("Dev buy set.");
       await advanceWizard(ctx, draft, true);
@@ -1400,10 +1434,36 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
 
     if (action === "devbuy_custom") {
       await ctx.answerCbQuery("Send custom amount.");
-      const unit = draft.data.launchpad === "robinhood" ? "ETH" : "SOL";
+      const unit = isEvmLaunchpad(draft.data.launchpad) ? evmNativeSymbol(draft.data.launchpad) : "SOL";
       const prompt = await ctx.reply(`Send any positive ${unit} amount for initial buy. Example: <code>0.2</code>`, telegramReplyOptions);
       draft.promptMessageId = prompt.message_id;
       draft.messageIds.add(prompt.message_id);
+      return;
+    }
+
+    if (action.startsWith("pair:")) {
+      const pair = action.split(":")[1];
+      if (pair !== "HYPE" && pair !== "USDC") throw new Error("Invalid pair.");
+      draft.data.pairAsset = pair;
+      await ctx.answerCbQuery(`Paired with ${pair}.`);
+      await advanceWizard(ctx, draft, true);
+      return;
+    }
+
+    if (action === "pair_custom") {
+      await ctx.answerCbQuery("Send the token address.");
+      const prompt = await ctx.reply("Reply with the token address on Elysium. Example: <code>0x1234...abcd</code>", telegramReplyOptions);
+      draft.promptMessageId = prompt.message_id;
+      draft.messageIds.add(prompt.message_id);
+      return;
+    }
+
+    if (action.startsWith("rewards:")) {
+      const bps = Number(action.split(":")[1]);
+      if (bps !== 0 && bps !== 100 && bps !== 300) throw new Error("Invalid holder reward.");
+      draft.data.holderRewardBps = bps;
+      await ctx.answerCbQuery(`Holder rewards ${bps / 100}%.`);
+      await advanceWizard(ctx, draft, true);
       return;
     }
 
@@ -1679,7 +1739,48 @@ async function confirmFromButton(ctx: Context, mode: LaunchMode, id: number): Pr
 async function sendLaunchConfirmation(ctx: Context, mode: LaunchMode, id: number): Promise<void> {
   const proposal = await getProposal(id);
   if (!proposal) return void (await ctx.reply(`Proposal #${id} not found.`));
-  if (proposal.launchpad === "robinhood") {
+  if (proposal.launchpad === "elysium") {
+    const planned = await planElysiumLaunch(proposal).then(
+      (plan) => ({ plan, error: undefined }),
+      (error: unknown) => ({ plan: undefined, error: error instanceof Error ? error.message.split("\n")[0] : String(error) })
+    );
+    const plan = planned.plan;
+    const devBuy = proposal.devBuyEth ?? config.DEFAULT_DEV_BUY_HYPE;
+    await ctx.reply(
+      [
+        `<b>Confirm Launch Spend #${proposal.id}</b>`,
+        "",
+        `<b>${escapeHtml(proposal.name)}</b> | <code>$${escapeHtml(proposal.symbol)}</code>`,
+        `Mode: <b>${mode === "group" ? "Group Wallet" : "Personal Wallet"}</b>`,
+        "Launchpad: <b>Elysium / Elysium Pairs</b>",
+        `Paired with: <b>${escapeHtml(plan?.quote.symbol ?? proposal.pairAsset ?? "HYPE")}</b>`,
+        `Holder rewards: <b>${(plan?.holderRewardBps ?? proposal.holderRewardBps ?? config.ELYSIUM_HOLDER_REWARD_BPS) / 100}%</b> of every trade`,
+        `Creator fee: <b>${config.ELYSIUM_CREATOR_FEE_BPS / 100}%</b> of every trade, to the launch wallet`,
+        `Start market cap: <b>$${config.ELYSIUM_START_FDV_USD.toLocaleString("en-US")}</b>`,
+        "",
+        `Initial buy: <b>${devBuy} HYPE</b>${plan && plan.quote.symbol !== "HYPE" && devBuy > 0 ? ` (swapped to ${escapeHtml(plan.quote.symbol)} first)` : ""}`,
+        plan
+          ? `Suggested wallet minimum: <b>${elysiumMinimumHype(plan).toFixed(4)} HYPE</b> (includes gas)`
+          : `&#9888; Couldn't check the launch yet: ${escapeHtml(planned.error ?? "unknown error")}`,
+        "",
+        "Only continue if the metadata, image, wallet, and spend are correct."
+      ].join("\n"),
+      {
+        ...telegramReplyOptions,
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: "Confirm Launch", callback_data: `confirm_launch:${mode}:${id}` },
+              { text: "Cancel", callback_data: `cancel_launch:${id}` }
+            ]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  if (isEvmLaunchpad(proposal.launchpad)) {
     const cost = await robinhoodLaunchCost(proposal);
 
     await ctx.reply(
@@ -1771,8 +1872,8 @@ async function runGroupLaunch(ctx: Context, id: number): Promise<void> {
 
   await withLaunchLock(ctx, `proposal:${id}`, async () => {
     const robinhoodWallet =
-      proposal.launchpad === "robinhood" ? await getOrCreateRobinhoodWallet("group", String(chatId)) : undefined;
-    const wallet = proposal.launchpad === "robinhood" ? undefined : await getPumpPortalApiKey("group", String(chatId));
+      isEvmLaunchpad(proposal.launchpad) ? await getOrCreateRobinhoodWallet("group", String(chatId)) : undefined;
+    const wallet = isEvmLaunchpad(proposal.launchpad) ? undefined : await getPumpPortalApiKey("group", String(chatId));
     const exportedWallet =
       proposal.launchpad === "pumpfun" || proposal.launchpad === "bonk" || proposal.launchpad === "bags"
         ? await exportPumpPortalWallet("group", String(chatId))
@@ -1806,8 +1907,8 @@ async function runGroupLaunch(ctx: Context, id: number): Promise<void> {
               robinhoodWallet?.address ?? wallet?.address
             }.`
           }
-        : proposal.launchpad === "robinhood"
-          ? await launchOnRobinhood(
+        : isEvmLaunchpad(proposal.launchpad)
+          ? await launchOnEvm(
               proposal,
               (await getRobinhoodWalletSecret("group", String(chatId))).privateKey,
               robinhoodWallet?.address
@@ -1856,13 +1957,13 @@ async function runPersonalLaunch(ctx: Context, id: number): Promise<void> {
   if (proposal.createdBy !== ctx.from.id && !(await isBotAdmin(ctx))) {
     return void (await ctx.reply("You can only personal-launch your own proposal."));
   }
-  if (proposal.launchpad !== "pumpfun" && proposal.launchpad !== "robinhood") {
-    return void (await ctx.reply("Personal launch currently supports Pump.fun and Robinhood Chain only. Use group/API launch for Bonk."));
+  if (proposal.launchpad !== "pumpfun" && !isEvmLaunchpad(proposal.launchpad)) {
+    return void (await ctx.reply("Personal launch currently supports Pump.fun, Robinhood Chain and Elysium only. Use group/API launch for Bonk."));
   }
 
   await withLaunchLock(ctx, `personal:${ctx.from.id}:${id}`, async () => {
     const wallet =
-      proposal.launchpad === "robinhood"
+      isEvmLaunchpad(proposal.launchpad)
         ? await getOrCreateRobinhoodWallet("user", String(ctx.from!.id))
         : await getOrCreateWallet("user", String(ctx.from!.id));
     if (!config.DRY_RUN) {
@@ -1892,8 +1993,8 @@ async function runPersonalLaunch(ctx: Context, id: number): Promise<void> {
             dryRun: true,
             message: `Dry run only. Would launch ${proposal.name} ($${proposal.symbol}) from personal wallet ${wallet.address}.`
           }
-        : proposal.launchpad === "robinhood"
-          ? await launchOnRobinhood(
+        : isEvmLaunchpad(proposal.launchpad)
+          ? await launchOnEvm(
               proposal,
               (await getRobinhoodWalletSecret("user", String(ctx.from!.id))).privateKey,
               wallet.address
@@ -1941,7 +2042,7 @@ async function executeLaunchJob(job: {
     let payerAddress: string | undefined;
     if (job.mode === "group") {
       const wallet =
-        proposal.launchpad === "robinhood"
+        isEvmLaunchpad(proposal.launchpad)
           ? await getOrCreateRobinhoodWallet("group", job.chatId)
           : await getPumpPortalApiKey("group", job.chatId);
       payerAddress = wallet.address;
@@ -1949,7 +2050,7 @@ async function executeLaunchJob(job: {
     } else if (job.mode === "personal") {
       if (!job.actorId) throw new Error("Personal launch job is missing actor id.");
       const wallet =
-        proposal.launchpad === "robinhood"
+        isEvmLaunchpad(proposal.launchpad)
           ? await getOrCreateRobinhoodWallet("user", String(job.actorId))
           : await getOrCreateWallet("user", String(job.actorId));
       payerAddress = wallet.address;
@@ -2037,15 +2138,15 @@ async function runQueuedLaunch(
   if (mode === "api") return launchProposal(proposal);
 
   if (mode === "group") {
-    const robinhoodWallet = proposal.launchpad === "robinhood" ? await getOrCreateRobinhoodWallet("group", chatId) : undefined;
-    const wallet = proposal.launchpad === "robinhood" ? undefined : await getPumpPortalApiKey("group", chatId);
+    const robinhoodWallet = isEvmLaunchpad(proposal.launchpad) ? await getOrCreateRobinhoodWallet("group", chatId) : undefined;
+    const wallet = isEvmLaunchpad(proposal.launchpad) ? undefined : await getPumpPortalApiKey("group", chatId);
     const exportedWallet =
       proposal.launchpad === "pumpfun" || proposal.launchpad === "bonk" || proposal.launchpad === "bags"
         ? await exportPumpPortalWallet("group", chatId)
         : undefined;
     let result =
-      proposal.launchpad === "robinhood"
-        ? await launchOnRobinhood(
+      isEvmLaunchpad(proposal.launchpad)
+        ? await launchOnEvm(
             proposal,
             (await getRobinhoodWalletSecret("group", chatId)).privateKey,
             robinhoodWallet?.address
@@ -2072,9 +2173,9 @@ async function runQueuedLaunch(
   }
 
   if (!actorId) throw new Error("Personal launch job is missing actor id.");
-  if (proposal.launchpad === "robinhood") {
+  if (isEvmLaunchpad(proposal.launchpad)) {
     const wallet = await getOrCreateRobinhoodWallet("user", String(actorId));
-    return launchOnRobinhood(
+    return launchOnEvm(
       proposal,
       (await getRobinhoodWalletSecret("user", String(actorId))).privateKey,
       wallet.address
@@ -2099,8 +2200,8 @@ function isRetryableLaunchJobError(error: unknown): boolean {
 
 async function assertGroupLaunchReady(proposal: Proposal, groupId: string, walletAddress: string): Promise<void> {
   const problems: string[] = [];
-  if (proposal.launchpad === "robinhood") {
-    await assertRobinhoodLaunchReady(proposal, walletAddress, "group");
+  if (isEvmLaunchpad(proposal.launchpad)) {
+    await assertEvmLaunchReady(proposal, walletAddress, "group");
     return;
   }
 
@@ -2175,8 +2276,8 @@ async function assertGroupLaunchReady(proposal: Proposal, groupId: string, walle
 
 async function assertPersonalLaunchReady(proposal: Proposal, walletAddress: string): Promise<void> {
   const problems: string[] = [];
-  if (proposal.launchpad === "robinhood") {
-    await assertRobinhoodLaunchReady(proposal, walletAddress, "personal");
+  if (isEvmLaunchpad(proposal.launchpad)) {
+    await assertEvmLaunchReady(proposal, walletAddress, "personal");
     return;
   }
 
@@ -2261,6 +2362,31 @@ async function robinhoodLaunchCost(
   });
   const feeAndGasEth = launchFeeEth === undefined ? ROBINHOOD_FALLBACK_FEE_AND_GAS_ETH : launchFeeEth + ROBINHOOD_GAS_BUFFER_ETH;
   return { launchFeeEth, devBuyEth, platformFeeEth, minimumEth: devBuyEth + platformFeeEth + feeAndGasEth };
+}
+
+/** Preflight for launches from the EVM wallets: Robinhood Chain (Pons/Bags) or Elysium (Elysium Pairs). */
+async function assertEvmLaunchReady(proposal: Proposal, walletAddress: string, mode: "group" | "personal"): Promise<void> {
+  if (proposal.launchpad === "elysium") return assertElysiumLaunchReady(proposal, walletAddress, mode);
+  return assertRobinhoodLaunchReady(proposal, walletAddress, mode);
+}
+
+async function assertElysiumLaunchReady(proposal: Proposal, walletAddress: string, mode: "group" | "personal"): Promise<void> {
+  const problems: string[] = [];
+  if (!proposal.image) problems.push("proposal has no image");
+  if (!config.PINATA_JWT) problems.push("PINATA_JWT is missing");
+  for (const problem of await elysiumLaunchProblems(proposal, walletAddress)) problems.push(`${mode} wallet: ${problem}`);
+  if (proposal.image) {
+    try {
+      await testLaunchImageFetch(proposal);
+    } catch (error) {
+      if (isTransientNetworkError(error)) {
+        console.warn(`[preflight:${proposal.id}] image fetch check skipped due network timeout: ${error instanceof Error ? error.message : String(error)}`);
+      } else {
+        problems.push(`image is not launch-ready: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+  if (problems.length > 0) throw new Error(`Elysium launch preflight failed:\n- ${problems.join("\n- ")}`);
 }
 
 async function assertRobinhoodLaunchReady(proposal: Proposal, walletAddress: string, mode: "group" | "personal"): Promise<void> {
@@ -2647,7 +2773,7 @@ function parseIdeaCommandShortcut(text: string): Partial<CoinIdeaInput> {
   const [, rawLaunchpad, ...rest] = text.trim().split(/\s+/);
   const data: Partial<CoinIdeaInput> = {};
 
-  if (rawLaunchpad === "pumpfun" || rawLaunchpad === "bonk" || rawLaunchpad === "robinhood") {
+  if (rawLaunchpad === "pumpfun" || rawLaunchpad === "bonk" || rawLaunchpad === "robinhood" || rawLaunchpad === "elysium") {
     data.launchpad = rawLaunchpad;
   } else if (rawLaunchpad === "bags") {
     data.launchpad = rawLaunchpad;
@@ -2702,10 +2828,18 @@ async function applyWizardText(ctx: Context, draft: Draft, value: string): Promi
     draft.data.image = value;
   } else if (draft.step === "devBuy") {
     const amount = Number(value);
-    const unit = draft.data.launchpad === "robinhood" ? "ETH" : "SOL";
+    const unit = isEvmLaunchpad(draft.data.launchpad) ? evmNativeSymbol(draft.data.launchpad) : "SOL";
     if (!Number.isFinite(amount) || amount <= 0) throw new Error(`Send a valid ${unit} amount, like 0.01.`);
-    if (draft.data.launchpad === "robinhood") draft.data.devBuyEth = amount;
+    if (isEvmLaunchpad(draft.data.launchpad)) draft.data.devBuyEth = amount;
     else draft.data.devBuySol = amount;
+  } else if (draft.step === "pair") {
+    const pair = value.trim();
+    if (!/^(w?hype|usdc|0x[0-9a-fA-F]{40})$/i.test(pair)) throw new Error("Send HYPE, USDC or a token address (0x...).");
+    draft.data.pairAsset = /^0x/i.test(pair) ? pair : pair.toUpperCase();
+  } else if (draft.step === "rewards") {
+    const percent = Number(value.replace("%", "").trim());
+    if (![0, 1, 3].includes(percent)) throw new Error("Holder rewards must be 0%, 1% or 3%.");
+    draft.data.holderRewardBps = percent * 100;
   } else if (draft.step === "feeShares") {
     draft.data.pumpfunFeeShares = normalizeFeeShareSetting(value);
   } else if (draft.step === "feeShareWallet") {
@@ -2777,7 +2911,12 @@ function nextDraftStep(draft: Draft): DraftStep {
   if (draft.step === "telegram") return "twitter";
   if (draft.step === "twitter") return "image";
   if (draft.step === "image") return "devBuy";
-  if (draft.step === "devBuy") return draft.data.launchpad === "pumpfun" ? "cashback" : customCaStepOrPreview(draft);
+  if (draft.step === "devBuy") {
+    if (draft.data.launchpad === "elysium") return "pair";
+    return draft.data.launchpad === "pumpfun" ? "cashback" : customCaStepOrPreview(draft);
+  }
+  if (draft.step === "pair") return "rewards";
+  if (draft.step === "rewards") return "preview";
   if (draft.step === "cashback") return "feeShares";
   if (draft.step === "feeShares") return customCaStepOrPreview(draft);
   if (draft.step === "feeShareWallet") return "feeSharePercent";
@@ -2839,6 +2978,7 @@ function wizardQuestion(step: DraftStep, draft?: Draft): {
           { text: "🎒 Bags", callback_data: "wizard:launchpad:bags" },
           { text: "🟢 Robinhood", callback_data: "wizard:launchpad:robinhood" }
         ],
+        ...(elysiumEnabled() ? [[{ text: "🟣 Elysium", callback_data: "wizard:launchpad:elysium" }]] : []),
         [{ text: "❌ Cancel", callback_data: "wizard:cancel" }]
       ]
     };
@@ -2858,6 +2998,10 @@ function wizardQuestion(step: DraftStep, draft?: Draft): {
     twitter: "Reply to this message with the Twitter/X link, tap Skip, or send <code>/skip</code>.",
     image: "Reply with an image URL or upload the image as a reply. Image is required for launch metadata.",
     devBuy: "Choose the initial buy amount, or tap Custom and send any positive amount.",
+    pair:
+      "What should this coin be paired with? Holders earn their rewards in it.\nTap HYPE or USDC, or tap Other token and reply " +
+      "with any token address on Elysium (it needs a HYPE pool on Uniswap v4).",
+    rewards: "What share of every buy and sell goes to holders? It is paid in the paired token and can never change.",
     cashback: "Pump.fun cashback uses the V2 create flow. Enable it only if you want cashback on this launch.",
     feeShares:
       "Choose Pump.fun creator-fee sharing. This can lock reward distribution once configured.",
@@ -2899,10 +3043,32 @@ function wizardQuestion(step: DraftStep, draft?: Draft): {
     twitter: [[skipButton("twitter")], [{ text: "❌ Cancel", callback_data: "wizard:cancel" }]],
     image: [[{ text: "❌ Cancel", callback_data: "wizard:cancel" }]],
     devBuy: [
+      draft?.data.launchpad === "elysium"
+        ? [
+            { text: "0.1 HYPE", callback_data: "wizard:devbuy:0.1" },
+            { text: "0.5 HYPE", callback_data: "wizard:devbuy:0.5" },
+            { text: "Custom", callback_data: "wizard:devbuy_custom" }
+          ]
+        : [
+            { text: "0.01", callback_data: "wizard:devbuy:0.01" },
+            { text: "0.05", callback_data: "wizard:devbuy:0.05" },
+            { text: "Custom", callback_data: "wizard:devbuy_custom" }
+          ],
+      [{ text: "❌ Cancel", callback_data: "wizard:cancel" }]
+    ],
+    pair: [
       [
-        { text: "0.01", callback_data: "wizard:devbuy:0.01" },
-        { text: "0.05", callback_data: "wizard:devbuy:0.05" },
-        { text: "Custom", callback_data: "wizard:devbuy_custom" }
+        { text: "HYPE", callback_data: "wizard:pair:HYPE" },
+        { text: "USDC", callback_data: "wizard:pair:USDC" },
+        { text: "Other token", callback_data: "wizard:pair_custom" }
+      ],
+      [{ text: "❌ Cancel", callback_data: "wizard:cancel" }]
+    ],
+    rewards: [
+      [
+        { text: "0%", callback_data: "wizard:rewards:0" },
+        { text: "1%", callback_data: "wizard:rewards:100" },
+        { text: "3%", callback_data: "wizard:rewards:300" }
       ],
       [{ text: "❌ Cancel", callback_data: "wizard:cancel" }]
     ],
@@ -2945,6 +3111,8 @@ function wizardQuestion(step: DraftStep, draft?: Draft): {
   };
 
   const titles: Partial<Record<DraftStep, string>> = {
+    pair: "Pair With",
+    rewards: "Holder Rewards",
     customCa: "Custom CA (optional)",
     customCaText: "Custom CA text"
   };
@@ -3069,15 +3237,17 @@ function walletMessage(title: string, wallet: WalletView): string {
     wallet.provider === "pumpportal"
       ? "Launch Wallet (Pump.fun SDK + Bonk API)"
       : wallet.provider === "evm"
-        ? "Robinhood Chain Wallet"
+        ? "EVM Wallet (Robinhood Chain + Elysium)"
       : "Launch Wallet";
   const balanceLine =
     wallet.provider === "evm"
-      ? wallet.balanceEth === undefined
+      ? wallet.balanceHype !== undefined
+        ? `Balance: <b>${wallet.balanceHype.toFixed(6)} HYPE</b> on Elysium`
+        : wallet.balanceEth === undefined
         ? wallet.balanceError
           ? `Balance: unavailable right now (${escapeHtml(wallet.balanceError)})`
-          : `Balance: use <code>/rhgroupbalance</code> or <code>/rhmybalance</code> to refresh`
-        : `Balance: <b>${wallet.balanceEth.toFixed(6)} ETH</b>`
+          : `Balance: use <code>/rhgroupbalance</code>, <code>/rhmybalance</code> or <code>/elymywallet</code> to refresh`
+        : `Balance: <b>${wallet.balanceEth.toFixed(6)} ETH</b> on Robinhood Chain`
       : wallet.balanceSol === undefined
         ? wallet.balanceError
           ? `Balance: unavailable right now (${escapeHtml(wallet.balanceError)})`
@@ -3087,7 +3257,7 @@ function walletMessage(title: string, wallet: WalletView): string {
   const fundingText = wallet.keyError
     ? `&#9888; <b>Don't deposit here yet.</b> ${escapeHtml(wallet.keyError)}`
     : wallet.provider === "evm"
-      ? "Deposit Robinhood Chain ETH to this address. The private key is encrypted and never shown in Telegram."
+      ? "Deposit ETH on Robinhood Chain or HYPE on Elysium to this address: the same key works on both. The private key is encrypted and never shown in Telegram."
       : "Deposit SOL to this address. Pump.fun signs with this encrypted wallet; Bonk uses its encrypted API key. The private key is never shown in Telegram.";
 
   return [
@@ -3137,11 +3307,20 @@ async function withEthBalance(wallet: WalletView): Promise<WalletView> {
   };
 }
 
+async function withHypeBalance(wallet: WalletView): Promise<WalletView> {
+  return {
+    ...wallet,
+    balanceHype: await getHypeBalance(wallet.address),
+    balanceError: undefined
+  };
+}
+
 function withBalanceError(wallet: WalletView, error: unknown): WalletView {
   return {
     ...wallet,
     balanceSol: undefined,
     balanceEth: undefined,
+    balanceHype: undefined,
     balanceError: error instanceof Error ? error.message : String(error)
   };
 }
@@ -3202,7 +3381,7 @@ function walletExportMessage(title: string, exported: ExportedWallets, earlier: 
       ? [
           "",
           "<b>Keep this private.</b> Anyone with a private key controls that wallet. Import it into Phantom (Solana) or MetaMask " +
-            "(Robinhood Chain) to move funds, then delete this message."
+            "(Robinhood Chain, Elysium) to move funds, then delete this message."
         ]
       : []),
     ...walletExportLines(exported),
@@ -3233,7 +3412,7 @@ function walletExportLines({ solana, robinhood }: ExportedWallets): string[] {
     ...(robinhood
       ? [
           "",
-          "<b>Robinhood Chain</b>",
+          "<b>EVM (Robinhood Chain + Elysium)</b>",
           `Address: <code>${escapeHtml(robinhood.address)}</code>`,
           keyLine(robinhood.privateKey, robinhood.error)
         ]
@@ -3609,6 +3788,8 @@ async function setupBotCommands(): Promise<void> {
     { command: "rhgroupbalance", description: "Check Robinhood group wallet balance" },
     { command: "rhmywallet", description: "Create/show Robinhood personal wallet" },
     { command: "rhmybalance", description: "Check Robinhood personal wallet balance" },
+    { command: "elygroupwallet", description: "Show group EVM wallet with Elysium HYPE balance" },
+    { command: "elymywallet", description: "Show your EVM wallet with Elysium HYPE balance" },
     { command: "claimfees", description: "Claim the group's creator fees" },
     { command: "claimmyfees", description: "Claim your personal creator fees" },
     ...(config.DEX_ORDERS_ENABLED

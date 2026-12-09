@@ -36,6 +36,23 @@ const envSchema = z.object({
   ROBINHOOD_PLATFORM_TREASURY_WALLET: z.string().default(""),
   ROBINHOOD_PLATFORM_FEE_ETH: z.coerce.number().min(0).default(0),
   DEFAULT_DEV_BUY_ETH: z.coerce.number().min(0).default(0.01),
+  // Elysium (Kinetiq's L2 over HyperEVM, HYPE gas) launches go through the Elysium Pairs launchpad contracts
+  // (Desktop/elysium-pairs/contracts). Launches stay off until ELYSIUM_FACTORY and ELYSIUM_ROUTER are set.
+  ELYSIUM_RPC_URL: z.string().default("https://rpc.elysium.kinetiq.xyz"),
+  ELYSIUM_CHAIN_ID: z.coerce.number().int().positive().default(99901),
+  ELYSIUM_EXPLORER_URL: z.string().default("https://elysium.kinetiq.xyz"),
+  ELYSIUM_FACTORY: z.string().default(""),
+  ELYSIUM_ROUTER: z.string().default(""),
+  // Uniswap v4 PoolManager on Elysium (Uniswap sdk-core addresses.ts) and canonical USDC.
+  ELYSIUM_POOL_MANAGER: z.string().default("0xE2e105d3F7209A9DA11f83cCf3E7398a753823F1"),
+  ELYSIUM_USDC: z.string().default("0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65"),
+  // First block to search for pools and launches; set it to the launchpad's deploy block to keep log queries small.
+  ELYSIUM_START_BLOCK: z.coerce.number().int().min(0).default(0),
+  ELYSIUM_START_FDV_USD: z.coerce.number().positive().default(5000),
+  ELYSIUM_CREATOR_FEE_BPS: z.coerce.number().int().min(0).max(100).default(50),
+  ELYSIUM_HOLDER_REWARD_BPS: z.coerce.number().int().refine((value) => [0, 100, 300].includes(value)).default(100),
+  DEFAULT_DEV_BUY_HYPE: z.coerce.number().min(0).default(0.1),
+  ELYSIUM_GAS_BUFFER_HYPE: z.coerce.number().min(0).default(0.02),
   BALANCE_CHECK_TIMEOUT_MS: z.coerce.number().int().positive().default(12000),
   BALANCE_CHECK_ATTEMPTS: z.coerce.number().int().positive().default(3),
   DEFAULT_DEV_BUY_SOL: z.coerce.number().positive().default(0.01),

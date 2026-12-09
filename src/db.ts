@@ -287,6 +287,9 @@ async function initializeDatabase(): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_custom_ca_orders_status ON custom_ca_orders(status, proposal_id);
 
     ALTER TABLE proposals ADD COLUMN IF NOT EXISTS chat_id TEXT;
+    ALTER TABLE proposals
+      ADD COLUMN IF NOT EXISTS pair_asset TEXT,
+      ADD COLUMN IF NOT EXISTS holder_reward_bps INTEGER;
     CREATE INDEX IF NOT EXISTS idx_proposals_chat_status ON proposals(chat_id, status, id);
 
     -- Ideas from before chat_id existed: a custom CA order recorded where its idea was submitted.
@@ -495,6 +498,9 @@ function mapProposal(row: QueryResultRow): Proposal {
     image: row.image ? String(row.image) : undefined,
     devBuySol: row.dev_buy_sol === null || row.dev_buy_sol === undefined ? undefined : Number(row.dev_buy_sol),
     devBuyEth: row.dev_buy_eth === null || row.dev_buy_eth === undefined ? undefined : Number(row.dev_buy_eth),
+    pairAsset: row.pair_asset ? String(row.pair_asset) : undefined,
+    holderRewardBps:
+      row.holder_reward_bps === null || row.holder_reward_bps === undefined ? undefined : Number(row.holder_reward_bps),
     pumpfunCashback:
       row.pumpfun_cashback === null || row.pumpfun_cashback === undefined ? undefined : Boolean(row.pumpfun_cashback),
     pumpfunFeeShares: row.pumpfun_fee_shares ? String(row.pumpfun_fee_shares) : undefined,
@@ -525,8 +531,8 @@ export async function createProposal(
     `INSERT INTO proposals (
       launchpad, name, symbol, description, website, telegram, twitter, image,
       dev_buy_sol, dev_buy_eth, pumpfun_cashback, pumpfun_fee_shares, created_by, created_by_username, created_at,
-      custom_ca_position, custom_ca_pattern, custom_ca_fee_sol, chat_id
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), $15, $16, $17, $18)
+      custom_ca_position, custom_ca_pattern, custom_ca_fee_sol, chat_id, pair_asset, holder_reward_bps
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), $15, $16, $17, $18, $19, $20)
     RETURNING *`,
     [
       idea.launchpad,
@@ -546,7 +552,9 @@ export async function createProposal(
       idea.customCaPattern ? idea.customCaPosition ?? null : null,
       idea.customCaPattern ?? null,
       idea.customCaPattern ? idea.customCaFeeSol ?? null : null,
-      chatId
+      chatId,
+      idea.launchpad === "elysium" ? idea.pairAsset ?? null : null,
+      idea.launchpad === "elysium" ? idea.holderRewardBps ?? null : null
     ]
   );
   return mapProposal(result.rows[0]);

@@ -1,6 +1,6 @@
 import type { InlineKeyboardButton } from "telegraf/types";
 import { config } from "./config.js";
-import type { CoinIdeaInput, LaunchResult, Proposal } from "./types.js";
+import { evmNativeSymbol, isEvmLaunchpad, type CoinIdeaInput, type LaunchResult, type Proposal } from "./types.js";
 
 export const telegramReplyOptions = {
   parse_mode: "HTML" as const,
@@ -19,6 +19,7 @@ export function helpMessage(): string {
     "<code>/idea bonk Example Dog EDOG</code>",
     "<code>/idea bags Example Bag EBAG</code>",
     "<code>/idea robinhood Example Hood EHOOD</code>",
+    "<code>/idea elysium Example Pair EPAIR</code>",
     "",
     "<b>Power template</b>",
     "<pre>/idea pumpfun",
@@ -35,6 +36,7 @@ export function helpMessage(): string {
     "&#128188; Group wallet launches use the group launch wallet.",
     "&#127890; Bags launches use the group launch wallet.",
     "&#129001; Robinhood Chain launches use the Robinhood ETH wallet.",
+    "&#128995; Elysium launches use the same EVM wallet, funded with HYPE. Pair a coin with HYPE, USDC or any token; holders earn a share of every trade in it.",
     "&#128176; Creator fees: <code>/claimfees</code> claims them into the group wallet; the group's owner exports its key in a DM with <code>/exportgroupwallet</code>."
   ].join("\n");
 }
@@ -48,7 +50,8 @@ export function helpKeyboard(): InlineKeyboardButton[][] {
     [
       { text: "Bags", url: "https://bags.fm" },
       { text: "Robinhood Chain", url: "https://docs.robinhood.com/chain/" }
-    ]
+    ],
+    [{ text: "Elysium", url: "https://elysium.kinetiq.xyz" }]
   ];
 }
 
@@ -64,9 +67,15 @@ export function proposalMessage(proposal: Proposal, heading = "New Coin Idea"): 
     `&#128313; <b>${escapeHtml(proposal.name)}</b> | <code>$${escapeHtml(proposal.symbol)}</code>`,
     `&#128640; Launchpad: <b>${launchpadName(proposal.launchpad)}</b>`,
     `&#128205; Status: <b>${statusLabel(proposal.status)}</b>`,
-    proposal.launchpad === "robinhood"
-      ? `&#128176; Initial Buy: <b>${proposal.devBuyEth ?? "default"} ETH</b>`
+    isEvmLaunchpad(proposal.launchpad)
+      ? `&#128176; Initial Buy: <b>${proposal.devBuyEth ?? "default"} ${evmNativeSymbol(proposal.launchpad)}</b>`
       : `&#128176; Dev Buy: <b>${proposal.devBuySol ?? "default"} SOL</b>`,
+    proposal.launchpad === "elysium" ? `&#128279; Paired With: <b>${escapeHtml(proposal.pairAsset ?? "HYPE")}</b>` : undefined,
+    proposal.launchpad === "elysium"
+      ? `&#127873; Holder Rewards: <b>${
+          proposal.holderRewardBps === undefined ? `default (${config.ELYSIUM_HOLDER_REWARD_BPS / 100}%)` : `${proposal.holderRewardBps / 100}%`
+        }</b> of every trade`
+      : undefined,
     proposal.launchpad === "pumpfun"
       ? `&#127873; Cashback: <b>${proposal.pumpfunCashback ? "Enabled" : "Off"}</b>`
       : undefined,
@@ -112,7 +121,7 @@ export function proposalKeyboard(proposal: Proposal, options: { apiLaunch?: bool
   if (proposal.status === "approved") {
     if (proposal.launchpad === "bags") {
       rows.push([{ text: "Launch Group", callback_data: `launch_group:${proposal.id}` }]);
-    } else if (proposal.launchpad === "robinhood") {
+    } else if (isEvmLaunchpad(proposal.launchpad)) {
       rows.push([
         { text: "Launch Group", callback_data: `launch_group:${proposal.id}` },
         { text: "Launch Me", callback_data: `launch_me:${proposal.id}` }
@@ -169,6 +178,8 @@ export function commandHelpMessage(): string {
     "<code>/rhgroupbalance</code> - check Robinhood Chain group wallet balance",
     "<code>/rhmywallet</code> - create/show your Robinhood Chain personal wallet",
     "<code>/rhmybalance</code> - check your Robinhood Chain personal wallet balance",
+    "<code>/elygroupwallet</code> - show the group EVM wallet with its Elysium HYPE balance",
+    "<code>/elymywallet</code> - show your EVM wallet with its Elysium HYPE balance",
     "<code>/txcheck &lt;signature&gt; [ca]</code> - inspect a launch transaction",
     "",
     "<b>Creator Fees</b>",
@@ -188,9 +199,9 @@ export function commandHelpMessage(): string {
     "<code>/exportgroupwallet &lt;group_id&gt;</code> - export a specific group's wallet keys, if you own the group",
     "<code>/exportmywallet</code> - export your personal wallet keys",
     "",
-    `Supported launchpads: <b>Pump.fun</b>, <b>Bonk</b>, <b>Bags</b>, and <b>Robinhood Chain</b> (via ${
+    `Supported launchpads: <b>Pump.fun</b>, <b>Bonk</b>, <b>Bags</b>, <b>Robinhood Chain</b> (via ${
       config.ROBINHOOD_LAUNCHPAD === "bags" ? "Bags" : "Pons"
-    }).`
+    }), and <b>Elysium</b> (Elysium Pairs).`
   ].join("\n");
 }
 
@@ -205,9 +216,7 @@ export function launchMessage(result: LaunchResult): string {
     result.platformFeeError ? `&#9888; Platform Fee: ${escapeHtml(result.platformFeeError)}` : undefined,
     result.mint ? `&#129689; CA: <code>${escapeHtml(result.mint)}</code>` : undefined,
     result.explorerUrl
-      ? result.launchpad === "robinhood"
-        ? `&#128269; Blockscout: <a href="${escapeAttr(result.explorerUrl)}">Blockscout</a>`
-        : `&#128269; Solscan: <a href="${escapeAttr(result.explorerUrl)}">Solscan</a>`
+      ? `&#128269; ${explorerName(result.launchpad)}: <a href="${escapeAttr(result.explorerUrl)}">${explorerName(result.launchpad)}</a>`
       : undefined,
     links.length > 0 ? `&#128279; Links: ${links.join(" | ")}` : undefined
   ]
@@ -218,8 +227,14 @@ export function launchMessage(result: LaunchResult): string {
 export function launchKeyboard(result: LaunchResult): InlineKeyboardButton[][] | undefined {
   if (!result.mint) return undefined;
   const rows: InlineKeyboardButton[][] = [[copyButton("Copy CA", result.mint)]];
-  if (result.explorerUrl) rows[0].push({ text: result.launchpad === "robinhood" ? "Blockscout" : "Solscan", url: result.explorerUrl });
+  if (result.explorerUrl) rows[0].push({ text: explorerName(result.launchpad), url: result.explorerUrl });
   return rows;
+}
+
+function explorerName(launchpad: LaunchResult["launchpad"]): string {
+  if (launchpad === "robinhood") return "Blockscout";
+  if (launchpad === "elysium") return "Explorer";
+  return "Solscan";
 }
 
 export function errorMessage(message: string, includeHelp = false): string {
@@ -286,6 +301,9 @@ function launchLinks(mint: string, launchpad: Proposal["launchpad"]): string[] {
     );
     links.push(`<a href="https://robinhoodchain.blockscout.com/token/${encodedMint}">Token</a>`);
     return links;
+  } else if (launchpad === "elysium") {
+    links.push(`<a href="${escapeAttr(`${config.ELYSIUM_EXPLORER_URL}/token/${encodedMint}`)}">Token</a>`);
+    return links;
   }
 
   links.push(`<a href="${escapeAttr(applyMintTemplate(config.AXIOM_LINK_TEMPLATE, mint))}">Axiom</a>`);
@@ -318,6 +336,7 @@ function launchpadName(launchpad: Proposal["launchpad"]): string {
   if (launchpad === "bonk") return "Bonk";
   if (launchpad === "bags") return "BagsApp";
   if (launchpad === "robinhood") return "Robinhood Chain";
+  if (launchpad === "elysium") return "Elysium";
   return "Pump.fun";
 }
 

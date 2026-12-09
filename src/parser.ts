@@ -1,12 +1,12 @@
 import { z } from "zod";
 import type { CoinIdeaInput, Launchpad, Proposal } from "./types.js";
 
-const launchpads = new Set<Launchpad>(["pumpfun", "bonk", "bags", "robinhood"]);
+const launchpads = new Set<Launchpad>(["pumpfun", "bonk", "bags", "robinhood", "elysium"]);
 // These become link buttons, and Telegram refuses a whole message over a link it doesn't accept.
 const httpUrl = z.string().url().refine((value) => /^https?:\/\//i.test(value), { message: "Links must start with https:// or http://." });
 
 export const ideaSchema = z.object({
-  launchpad: z.enum(["pumpfun", "bonk", "bags", "robinhood"]),
+  launchpad: z.enum(["pumpfun", "bonk", "bags", "robinhood", "elysium"]),
   name: z.string().min(2).max(32),
   symbol: z
     .string()
@@ -24,7 +24,14 @@ export const ideaSchema = z.object({
     })
     .optional(),
   devBuySol: z.number().positive().max(5).optional(),
-  devBuyEth: z.number().positive().max(5).optional(),
+  // ETH on Robinhood Chain, HYPE on Elysium.
+  devBuyEth: z.number().positive().max(50).optional(),
+  pairAsset: z
+    .string()
+    .trim()
+    .refine((value) => /^(w?hype|usdc|0x[0-9a-fA-F]{40})$/i.test(value), { message: "Pair must be HYPE, USDC or a token address." })
+    .optional(),
+  holderRewardBps: z.union([z.literal(0), z.literal(100), z.literal(300)]).optional(),
   pumpfunCashback: z.boolean().optional(),
   pumpfunFeeShares: z.string().max(500).optional(),
   // Only the wizard sets these, after quoting the price; the paste format never reads them.
@@ -62,12 +69,22 @@ export function parseIdea(text: string): CoinIdeaInput {
     twitter: optional(fields.get("twitter") ?? fields.get("x")),
     image: optional(fields.get("image")),
     devBuySol: fields.get("devbuysol") ? Number(fields.get("devbuysol")) : undefined,
-    devBuyEth: fields.get("devbuyeth") ? Number(fields.get("devbuyeth")) : undefined,
+    devBuyEth: fields.get("devbuyeth") ?? fields.get("devbuyhype") ? Number(fields.get("devbuyeth") ?? fields.get("devbuyhype")) : undefined,
+    pairAsset: optional(fields.get("pair") ?? fields.get("pairasset")),
+    holderRewardBps: parseRewardPercent(fields.get("holderrewards") ?? fields.get("rewards")),
     pumpfunCashback: parseOptionalBoolean(fields.get("cashback") ?? fields.get("pumpfuncashback")),
     pumpfunFeeShares: optional(fields.get("feeshares") ?? fields.get("pumpfunfeeshares"))
   };
 
   return ideaSchema.parse(rawIdea);
+}
+
+/** "1%", "1" or "3%" -> basis points. */
+function parseRewardPercent(value: string | undefined): number | undefined {
+  if (!value) return undefined;
+  const percent = Number(value.replace("%", "").trim());
+  if (![0, 1, 3].includes(percent)) throw new Error("HolderRewards must be 0%, 1% or 3%.");
+  return percent * 100;
 }
 
 function parseOptionalBoolean(value: string | undefined): boolean | undefined {
@@ -91,7 +108,7 @@ function normalizeLaunchpad(value: string | undefined): Launchpad {
   if (normalized && launchpads.has(normalized as Launchpad)) {
     return normalized as Launchpad;
   }
-  throw new Error("Use `/idea pumpfun`, `/idea bonk`, `/idea bags`, or `/idea robinhood` as the first line.");
+  throw new Error("Use `/idea pumpfun`, `/idea bonk`, `/idea bags`, `/idea robinhood`, or `/idea elysium` as the first line.");
 }
 
 export function formatProposal(proposal: Proposal): string {
@@ -104,9 +121,13 @@ export function formatProposal(proposal: Proposal): string {
     proposal.telegram ? `Telegram: ${proposal.telegram}` : undefined,
     proposal.twitter ? `Twitter/X: ${proposal.twitter}` : undefined,
     proposal.image ? `Image: ${proposal.image}` : undefined,
-    proposal.launchpad === "robinhood"
-      ? `Initial buy: ${proposal.devBuyEth ?? "default"} ETH`
+    proposal.launchpad === "robinhood" || proposal.launchpad === "elysium"
+      ? `Initial buy: ${proposal.devBuyEth ?? "default"} ${proposal.launchpad === "elysium" ? "HYPE" : "ETH"}`
       : `Dev buy: ${proposal.devBuySol ?? "default"} SOL`,
+    proposal.launchpad === "elysium" ? `Paired with: ${proposal.pairAsset ?? "HYPE"}` : undefined,
+    proposal.launchpad === "elysium" && proposal.holderRewardBps !== undefined
+      ? `Holder rewards: ${proposal.holderRewardBps / 100}%`
+      : undefined,
     `Submitted by: ${proposal.createdByUsername ?? proposal.createdBy}`
   ].filter(Boolean);
 
@@ -127,6 +148,8 @@ export function ideaHelp(): string {
     "Image: https://example.com/logo.png",
     "DevBuySol: 0.01",
     "",
-    "For Robinhood Chain, use <code>/idea robinhood</code> and optionally <code>DevBuyEth: 0.01</code>."
+    "For Robinhood Chain, use <code>/idea robinhood</code> and optionally <code>DevBuyEth: 0.01</code>.",
+    "For Elysium, use <code>/idea elysium</code> and optionally <code>Pair: HYPE</code> (or USDC, or a token address), " +
+      "<code>HolderRewards: 1%</code> (0%, 1% or 3%) and <code>DevBuyHype: 0.1</code>."
   ].join("\n");
 }

@@ -1,6 +1,7 @@
 import { config } from "../config.js";
 import type { LaunchResult, Proposal } from "../types.js";
 import { launchWithBags } from "./bags.js";
+import { launchWithElysium } from "./elysium.js";
 import { launchWithPons, readPonsLaunchFeeEth } from "./pons.js";
 import { launchWithPumpPortal } from "./pumpportal.js";
 import { launchWithRobinhoodBags, readBagsCreationFeeEth } from "./robinhood.js";
@@ -25,8 +26,8 @@ export async function launchProposal(proposal: Proposal): Promise<LaunchResult> 
     return launchWithBags(proposal, config.PUMPFUN_SIGNER_PRIVATE_KEY);
   }
 
-  if (proposal.launchpad === "robinhood") {
-    throw new Error("Robinhood Chain launches use group or personal Robinhood wallets. Use Launch Group or Launch Me.");
+  if (proposal.launchpad === "robinhood" || proposal.launchpad === "elysium") {
+    throw new Error("EVM launches (Robinhood Chain, Elysium) use the group or personal EVM wallets. Use Launch Group or Launch Me.");
   }
 
   throw new Error(`Unsupported launchpad: ${proposal.launchpad}`);
@@ -45,6 +46,13 @@ export function launchOnRobinhood(
   return config.ROBINHOOD_LAUNCHPAD === "bags"
     ? launchWithRobinhoodBags(proposal, privateKey, expectedAddress)
     : launchWithPons(proposal, privateKey, expectedAddress);
+}
+
+/** Launches an EVM proposal (Robinhood Chain or Elysium) from an EVM wallet key. */
+export function launchOnEvm(proposal: Proposal, privateKey: `0x${string}`, expectedAddress?: string): Promise<LaunchResult> {
+  return proposal.launchpad === "elysium"
+    ? launchWithElysium(proposal, privateKey, expectedAddress)
+    : launchOnRobinhood(proposal, privateKey, expectedAddress);
 }
 
 /** The selected Robinhood launchpad's current launch fee in ETH, read live. */

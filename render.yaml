@@ -17,6 +17,11 @@ services:
         sync: false
       - key: ALLOW_GROUP_ADMINS
         value: "true"
+      # Elysium launches stay off until both are set (dashboard, so a Blueprint sync never resets them).
+      - key: ELYSIUM_FACTORY
+        sync: false
+      - key: ELYSIUM_ROUTER
+        sync: false
       - key: ROBINHOOD_RPC_URL
         value: https://rpc.mainnet.chain.robinhood.com
       - key: ROBINHOOD_PLATFORM_TREASURY_WALLET

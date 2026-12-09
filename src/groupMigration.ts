@@ -29,7 +29,7 @@ export function upgradedChatIdFrom(error: unknown): string | undefined {
 type WalletLine = Pick<StoredWallet, "scope" | "address">;
 
 export function walletChainLabel(scope: StoredWallet["scope"]): string {
-  if (scope === "group_evm" || scope === "user_evm") return "Robinhood Chain";
+  if (scope === "group_evm" || scope === "user_evm") return "EVM (Robinhood Chain + Elysium)";
   if (scope === "group") return "Solana (old local wallet)";
   return "Solana";
 }

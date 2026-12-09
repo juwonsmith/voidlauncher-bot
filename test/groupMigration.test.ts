@@ -55,7 +55,7 @@ describe("what the group is told", () => {
 
   it("names a kept wallet and how to reach it", () => {
     const notice = groupMoveNotice([], [ROBINHOOD]) ?? "";
-    assert.match(notice, /Robinhood Chain: <code>0x0{38}aa<\/code>/);
+    assert.match(notice, /EVM \(Robinhood Chain \+ Elysium\): <code>0x0{38}aa<\/code>/);
     assert.match(notice, /\/exportgroupwallet/);
     assert.match(notice, /\/claimfees/);
     assert.doesNotMatch(notice, /Back with the group/);

@@ -1,4 +1,14 @@
-export type Launchpad = "pumpfun" | "bonk" | "bags" | "robinhood";
+export type Launchpad = "pumpfun" | "bonk" | "bags" | "robinhood" | "elysium";
+
+/** Launchpads that launch from the bot's EVM wallets (group_evm / user_evm). One key works on every EVM chain. */
+export function isEvmLaunchpad(launchpad: Launchpad | undefined): launchpad is "robinhood" | "elysium" {
+  return launchpad === "robinhood" || launchpad === "elysium";
+}
+
+/** The gas token an EVM launchpad's initial buy is paid in. */
+export function evmNativeSymbol(launchpad: Launchpad | undefined): "ETH" | "HYPE" {
+  return launchpad === "elysium" ? "HYPE" : "ETH";
+}
 export type ProposalStatus = "pending" | "approved" | "rejected" | "launched";
 
 export interface CoinIdeaInput {
@@ -11,7 +21,12 @@ export interface CoinIdeaInput {
   twitter?: string;
   image?: string;
   devBuySol?: number;
+  /** Initial buy in the EVM chain's gas token: ETH on Robinhood Chain, HYPE on Elysium. */
   devBuyEth?: number;
+  /** Elysium: what the coin is paired with — "HYPE", "USDC" or a token address. Holders are rewarded in it. */
+  pairAsset?: string;
+  /** Elysium: share of every trade paid to holders, in basis points (0, 100 or 300). */
+  holderRewardBps?: number;
   pumpfunCashback?: boolean;
   pumpfunFeeShares?: string;
   customCaPosition?: "start" | "end";

@@ -17,6 +17,7 @@ export interface WalletView {
   hasApiKey: boolean;
   balanceSol?: number;
   balanceEth?: number;
+  balanceHype?: number;
   balanceError?: string;
   /** Set when none of the bot's keys can decrypt this wallet, so it can't launch from or export it. */
   keyError?: string;

@@ -4,30 +4,40 @@ import { getWallet, listEarlierGroupWallets, listLaunchedMints, type StoredWalle
 import { ROBINHOOD_EXPLORER_URL } from "../launchpads/robinhoodChain.js";
 import { escapeHtml } from "../messages.js";
 import { exportWalletSecretBase58, getRobinhoodWalletSecret } from "../wallets.js";
+import { elysiumEnabled, elysiumTxUrl, formatTokenAmount } from "../launchpads/elysium.js";
+import { claimElysiumFees, planElysiumFeeClaims } from "./elysium.js";
 import { claimPonsFees, planPonsFeeClaims } from "./robinhood.js";
 import { claimSolanaFees, planSolanaFeeClaims, solanaPlanTotals } from "./solana.js";
 import type { ClaimRun, FeeClaimed, FeeLaunchpad } from "./types.js";
 
-export type FeeChain = "solana" | "robinhood";
+export type FeeChain = "solana" | "robinhood" | "elysium";
 
 export interface FeeClaimScope {
   kind: "group" | "user";
   id: string;
 }
 
-const CHAINS: FeeChain[] = ["solana", "robinhood"];
+/** Elysium is only checked once the launchpad is configured. */
+const chains = (): FeeChain[] => ["solana", "robinhood", ...(elysiumEnabled() ? (["elysium"] as const) : [])];
 const WALLET_SCOPES: Record<FeeClaimScope["kind"], Record<FeeChain, StoredWallet["scope"]>> = {
-  group: { solana: "group_portal", robinhood: "group_evm" },
-  user: { solana: "user", robinhood: "user_evm" }
+  group: { solana: "group_portal", robinhood: "group_evm", elysium: "group_evm" },
+  user: { solana: "user", robinhood: "user_evm", elysium: "user_evm" }
 };
-const LAUNCHPAD_LABELS: Record<FeeLaunchpad, string> = { pumpfun: "Pump.fun", bags: "Bags", pons: "Pons" };
+const LAUNCHPAD_LABELS: Record<FeeLaunchpad, string> = {
+  pumpfun: "Pump.fun",
+  bags: "Bags",
+  pons: "Pons",
+  elysium: "Creator fees",
+  "elysium-rewards": "Holder rewards"
+};
 
 export interface ChainFeeStatus {
   chain: FeeChain;
   wallet: string;
   /** A wallet the group kept from before it became a supergroup. */
   earlier?: boolean;
-  sources: Array<{ label: string; amount: bigint }>;
+  /** Amounts are in the chain's gas token unless symbol and decimals are set. */
+  sources: Array<{ label: string; amount: bigint; symbol?: string; decimals?: number }>;
   notes: string[];
   error?: string;
 }
@@ -55,7 +65,7 @@ async function launchWallets(scope: FeeClaimScope, chain: FeeChain): Promise<Arr
 export async function checkCreatorFees(scope: FeeClaimScope): Promise<ChainFeeStatus[]> {
   const statuses: ChainFeeStatus[] = [];
 
-  for (const chain of CHAINS) for (const { wallet, earlier } of await launchWallets(scope, chain)) {
+  for (const chain of chains()) for (const { wallet, earlier } of await launchWallets(scope, chain)) {
     const status: ChainFeeStatus = { chain, wallet: wallet.address, earlier, sources: [], notes: [] };
     statuses.push(status);
 
@@ -68,6 +78,12 @@ export async function checkCreatorFees(scope: FeeClaimScope): Promise<ChainFeeSt
         const totals = solanaPlanTotals(plan);
         status.sources.push({ label: "Pump.fun", amount: totals.pumpfun }, { label: "Bags", amount: totals.bags });
         if (plan.bagsError) status.notes.push(`Bags couldn't be checked: ${plan.bagsError}`);
+      } else if (chain === "elysium") {
+        const plan = await planElysiumFeeClaims(wallet.address, await listLaunchedMints(wallet.address, "elysium"));
+        for (const source of plan.sources) {
+          const unit = { symbol: source.asset.symbol, decimals: source.asset.decimals };
+          status.sources.push({ label: "Creator fees", amount: source.creator, ...unit }, { label: "Holder rewards", amount: source.holder, ...unit });
+        }
       } else {
         const plan = await planPonsFeeClaims(wallet.address, await listLaunchedMints(wallet.address, "robinhood"));
         status.sources.push({ label: "Pons", amount: plan.amount });
@@ -83,7 +99,7 @@ export async function checkCreatorFees(scope: FeeClaimScope): Promise<ChainFeeSt
 export async function claimCreatorFees(scope: FeeClaimScope): Promise<ChainClaimOutcome[]> {
   const outcomes: ChainClaimOutcome[] = [];
 
-  for (const chain of CHAINS) for (const { wallet, earlier } of await launchWallets(scope, chain)) {
+  for (const chain of chains()) for (const { wallet, earlier } of await launchWallets(scope, chain)) {
     const outcome: ChainClaimOutcome = { chain, wallet: wallet.address, earlier, claims: [], errors: [] };
     outcomes.push(outcome);
 
@@ -94,6 +110,12 @@ export async function claimCreatorFees(scope: FeeClaimScope): Promise<ChainClaim
         const plan = await planSolanaFeeClaims(wallet.address, await listLaunchedMints(wallet.address, "pumpfun"));
         if (plan.bagsError) outcome.errors.push(`Bags couldn't be checked: ${plan.bagsError}`);
         run = await claimSolanaFees(secretKey, plan);
+      } else if (chain === "elysium") {
+        const { privateKey } = await getRobinhoodWalletSecret(scope.kind, wallet.scopeId);
+        run = await claimElysiumFees(
+          privateKey,
+          await planElysiumFeeClaims(wallet.address, await listLaunchedMints(wallet.address, "elysium"))
+        );
       } else {
         const { privateKey } = await getRobinhoodWalletSecret(scope.kind, wallet.scopeId);
         run = await claimPonsFees(
@@ -121,7 +143,7 @@ export function feeStatusMessage(scope: FeeClaimScope, statuses: ChainFeeStatus[
   for (const status of statuses) {
     lines.push("", `<b>${chainLabel(status.chain)}</b> · ${walletLabel(status)} <code>${shortAddress(status.wallet)}</code>`);
     const found = status.sources.filter((source) => source.amount > 0n);
-    for (const source of found) lines.push(`${source.label}: <b>${formatAmount(source.amount, status.chain)}</b>`);
+    for (const source of found) lines.push(`${source.label}: <b>${formatAmount(source.amount, status.chain, source)}</b>`);
     if (status.error) lines.push(`Couldn't check for fees: ${escapeHtml(status.error)}`);
     else if (found.length === 0) lines.push("Nothing to claim right now.");
     for (const note of status.notes) lines.push(`<i>${escapeHtml(note)}</i>`);
@@ -132,7 +154,7 @@ export function feeStatusMessage(scope: FeeClaimScope, statuses: ChainFeeStatus[
     lines.push(
       "",
       "<b>Claim fees</b> moves them into the launch wallets. Network fees are paid from those wallets, so leave a " +
-        "little SOL or ETH in them."
+        "little SOL, ETH or HYPE in them."
     );
   }
   return { text: lines.join("\n"), canClaim };
@@ -152,7 +174,7 @@ export function feeClaimResultMessage(scope: FeeClaimScope, outcomes: ChainClaim
     );
     for (const claim of outcome.claims) {
       lines.push(
-        `${LAUNCHPAD_LABELS[claim.launchpad]}: <b>${formatAmount(claim.amount, outcome.chain)}</b> · ` +
+        `${LAUNCHPAD_LABELS[claim.launchpad]}: <b>${formatAmount(claim.amount, outcome.chain, claim)}</b> · ` +
           `<a href="${explorerTxUrl(outcome.chain, claim.tx)}">transaction</a>`
       );
     }
@@ -177,17 +199,19 @@ function walletLabel(wallet: { earlier?: boolean }): string {
 }
 
 export function chainLabel(chain: FeeChain): string {
-  return chain === "solana" ? "Solana" : "Robinhood Chain";
+  return chain === "solana" ? "Solana" : chain === "elysium" ? "Elysium" : "Robinhood Chain";
 }
 
-export function formatAmount(value: bigint, chain: FeeChain): string {
-  const symbol = chain === "solana" ? "SOL" : "ETH";
+export function formatAmount(value: bigint, chain: FeeChain, unit?: { symbol?: string; decimals?: number }): string {
+  if (unit?.symbol && unit.decimals !== undefined) return formatTokenAmount(value, unit.decimals, escapeHtml(unit.symbol));
+  const symbol = chain === "solana" ? "SOL" : chain === "elysium" ? "HYPE" : "ETH";
   const amount = Number(value) / 10 ** (chain === "solana" ? 9 : 18);
   if (value > 0n && amount < 0.000001) return `&lt;0.000001 ${symbol}`;
   return `${amount.toLocaleString("en-US", { maximumFractionDigits: 6 })} ${symbol}`;
 }
 
 function explorerTxUrl(chain: FeeChain, tx: string): string {
+  if (chain === "elysium") return elysiumTxUrl(tx);
   return chain === "solana" ? `https://solscan.io/tx/${tx}` : `${ROBINHOOD_EXPLORER_URL}/tx/${tx}`;
 }
 
