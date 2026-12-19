@@ -1717,7 +1717,7 @@ async function runApiLaunch(ctx: Context, id: number): Promise<void> {
     const progressMessage = await ctx.reply(
       config.DRY_RUN
         ? `&#129514; <b>Running dry launch for #${id}...</b>`
-        : `&#128640; <b>Starting API launch for #${id}...</b>\nThis can take a moment while metadata uploads.`,
+        : `&#9203; <b>Starting API launch for #${id}...</b>\nThis can take a moment while metadata uploads.`,
       telegramReplyOptions
     );
 
@@ -2014,7 +2014,7 @@ async function runGroupLaunch(ctx: Context, id: number): Promise<void> {
     const progressMessage = await ctx.reply(
       config.DRY_RUN
         ? `&#129514; <b>Running dry group launch for #${id}...</b>`
-        : `&#128640; <b>Starting group-wallet launch for #${id}...</b>\nThis can take a moment while metadata uploads.`,
+        : `&#9203; <b>Starting group-wallet launch for #${id}...</b>\nThis can take a moment while metadata uploads.`,
       telegramReplyOptions
     );
 
@@ -2102,7 +2102,7 @@ async function runPersonalLaunch(ctx: Context, id: number): Promise<void> {
     const progressMessage = await ctx.reply(
       config.DRY_RUN
         ? `&#129514; <b>Running dry personal launch for #${id}...</b>`
-        : `&#128640; <b>Starting personal-wallet launch for #${id}...</b>\nThis can take a moment while metadata uploads.`,
+        : `&#9203; <b>Starting personal-wallet launch for #${id}...</b>\nThis can take a moment while metadata uploads.`,
       telegramReplyOptions
     );
 
@@ -2195,7 +2195,7 @@ async function executeLaunchJob(job: {
         job.chatId,
         config.DRY_RUN
           ? `🧪 <b>Running queued dry launch job #${job.id} for #${job.proposalId}...</b>`
-          : `🚀 <b>Running queued launch job #${job.id} for #${job.proposalId}...</b>\nThis can take a moment while metadata uploads.`,
+          : `&#9203; <b>Running queued launch job #${job.id} for #${job.proposalId}...</b>\nThis can take a moment while metadata uploads.`,
         telegramReplyOptions
       )
       .catch((error) => void logError("launch_progress_message_failed", error, { jobId: job.id }));
@@ -3194,7 +3194,7 @@ function wizardQuestion(step: DraftStep, draft?: Draft): {
       text: wizardQuestionMessage("Step 1/8: Choose Launchpad", "Where should this idea launch?"),
       keyboard: [
         [
-          { text: "🚀 Pump.fun", callback_data: "wizard:launchpad:pumpfun" },
+          { text: "⚪ Pump.fun", callback_data: "wizard:launchpad:pumpfun" },
           { text: "🟠 Bonk", callback_data: "wizard:launchpad:bonk" }
         ],
         [

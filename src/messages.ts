@@ -11,7 +11,7 @@ export function helpMessage(): string {
   return [
     "<b>VoidLauncher</b>",
     "",
-    "&#128640; <b>Drop a coin idea</b>",
+    "&#9673; <b>Drop a coin idea</b>",
     "Use <code>/idea</code> for the guided wizard, then launch with buttons.",
     "",
     "<b>Fast start</b>",
@@ -65,7 +65,7 @@ export function proposalMessage(proposal: Proposal, heading = "New Coin Idea"): 
     `&#128138; <b>${escapeHtml(heading)} #${proposal.id}</b>`,
     "",
     `&#128313; <b>${escapeHtml(proposal.name)}</b> | <code>$${escapeHtml(proposal.symbol)}</code>`,
-    `&#128640; Launchpad: <b>${launchpadName(proposal.launchpad)}</b>`,
+    `&#9673; Launchpad: <b>${launchpadName(proposal.launchpad)}</b>`,
     `&#128205; Status: <b>${statusLabel(proposal.status)}</b>`,
     isEvmLaunchpad(proposal.launchpad)
       ? `&#128176; Initial Buy: <b>${proposal.devBuyEth ?? "default"} ${evmNativeSymbol(proposal.launchpad)}</b>`
@@ -210,7 +210,7 @@ export function launchMessage(result: LaunchResult): string {
   const links = result.mint ? launchLinks(result.mint, result.launchpad) : [];
 
   return [
-    result.dryRun ? `&#129514; <b>${escapeHtml(result.message)}</b>` : `&#128640; ${escapeHtml(result.message)}`,
+    result.dryRun ? `&#129514; <b>${escapeHtml(result.message)}</b>` : `&#9673; ${escapeHtml(result.message)}`,
     result.feeSharingUrl ? `&#129309; Fee Share: <a href="${escapeAttr(result.feeSharingUrl)}">Locked</a>` : undefined,
     result.feeSharingError ? `&#9888; Fee Share: ${escapeHtml(result.feeSharingError)}` : undefined,
     result.platformFeeUrl ? `&#128188; Platform Fee: <a href="${escapeAttr(result.platformFeeUrl)}">Paid</a>` : undefined,
