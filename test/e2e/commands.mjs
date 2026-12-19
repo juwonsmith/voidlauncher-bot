@@ -88,7 +88,8 @@ const FEE_WALLET = bs58.encode(nacl.sign.keyPair().publicKey);
 // Errors this run causes on purpose. Anything else in the bot's error log fails it.
 const EXPECTED_ERRORS = new Set([
   "approve_failed", // an idea whose uploaded image Telegram no longer has
-  "group_export_check_failed" // /exportgroupwallet for a chat Telegram doesn't know
+  "group_export_check_failed", // /exportgroupwallet for a chat Telegram doesn't know
+  "launch_result_message_failed" // a launch result Telegram keeps refusing, on purpose
 ]);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -131,6 +132,9 @@ let nextMessageId = 5000;
 let nextCallbackId = 1;
 let lastAction = "startup";
 let pumpPortalDown = false;
+/** sendMessage calls to refuse with a 429 first, the way Telegram does when the bot is over its rate limits. */
+const rateLimits = [];
+const rateLimited = [];
 /** Wallets the fake PumpPortal handed out: their keys must only ever reach a group's owner, in a DM. */
 const portalWallets = [];
 
@@ -251,6 +255,20 @@ const telegram = http.createServer(async (req, res) => {
 
   const { method, payload } = call;
   if (method !== "getUpdates") calls.push(call);
+
+  const limit = method === "sendMessage" && rateLimits.find((rule) => rule.times > 0 && rule.match.test(payload.text ?? ""));
+  if (limit) {
+    limit.times -= 1;
+    // Telegram didn't take it, so the finders mustn't see it as sent.
+    calls.pop();
+    rateLimited.push(call);
+    return send(res, 429, {
+      ok: false,
+      error_code: 429,
+      description: `Too Many Requests: retry after ${limit.retryAfter}`,
+      parameters: { retry_after: limit.retryAfter }
+    });
+  }
 
   switch (method) {
     case "getMe":
@@ -481,6 +499,9 @@ async function launchDry(name, from, chatId, command, mode, id, ideaName, cardMa
   return expectAfter(`${name}: the dry run reports what it would launch`, mark, chatId, `Would launch ${ideaName}`, 30_000);
 }
 
+/** Progress notices for an idea's queued jobs since `mark`: one per run of the job. */
+const runsSince = (mark, id) => calls.slice(mark).filter((c) => c.method === "sendMessage" && textOf(c).includes(`dry launch job #`) && textOf(c).includes(`for #${id}.`)).length;
+
 // ---------- The wizard ----------
 const promptOf = (call) => (call && !call.failed ? { id: messageIdOf(call), call } : undefined);
 const nextOut = (mark, chatId, timeout = 12_000) => maybeFind(mark, inChat(chatId), timeout);
@@ -682,7 +703,8 @@ await scenario("group wallets", async () => {
   await refused("someone posting as a channel isn't a group admin", CHANNEL_BOT, A, "/groupwallet", policy.ADMIN_ONLY, { senderChat: CHANNEL });
 
   pumpPortalDown = true;
-  await expectReply("/groupwallet while PumpPortal is down says so, and the bot keeps going", U.stranger, B, "/groupwallet", "PumpPortal wallet creation failed");
+  const down = await expectReply("/groupwallet while PumpPortal is down says so, and the bot keeps going", U.stranger, B, "/groupwallet", "PumpPortal wallet creation failed");
+  check("...and still shows the EVM wallet", textOf(down).includes("<b>Robinhood Chain</b>") && /Address: <code>0x[0-9a-fA-F]{40}<\/code>/.test(textOf(down)), textOf(down));
   pumpPortalDown = false;
   await expectReply("...and leaves no half-made wallet behind", U.stranger, B, "/groupbalance", "No group wallet yet");
 
@@ -691,15 +713,21 @@ await scenario("group wallets", async () => {
   portalByGroup.set(A, portalWallets.at(-1));
   check("...which is the wallet PumpPortal made", Boolean(groupSol) && groupSol === portalWallets.at(-1)?.publicKey, groupSol);
   check("...and its balance, which the dead RPC can't give, shows as unavailable", textOf(created).includes("Balance: unavailable right now"), textOf(created));
-  check("...with a Copy Address button", (created?.payload.reply_markup?.inline_keyboard ?? []).flat().some((b) => b.copy_text?.text === groupSol));
+  check("...with a copy button for the SOL address", (created?.payload.reply_markup?.inline_keyboard ?? []).flat().some((b) => b.copy_text?.text === groupSol));
+  const listed = [...textOf(created).matchAll(/Address: <code>([^<]+)<\/code>/g)].map((m) => m[1]);
+  groupEvm = listed[1];
+  check("...and lists Solana, Robinhood Chain and Elysium together", ["<b>Solana</b>", "<b>Robinhood Chain</b>", "<b>Elysium</b>"].every((n) => textOf(created).includes(n)), textOf(created));
+  check("...with one EVM address for Robinhood Chain and Elysium", listed.length === 3 && /^0x[0-9a-fA-F]{40}$/.test(groupEvm ?? "") && listed[2] === groupEvm, listed.join(" "));
+  check("...a copy button for it too", (created?.payload.reply_markup?.inline_keyboard ?? []).flat().some((b) => b.copy_text?.text === groupEvm));
+  check("...says it made the EVM wallet once, not twice", textOf(created).split("Created a new wallet.").length - 1 === 2, textOf(created));
+  check("...and the balances it couldn't read show as unavailable, three times", textOf(created).split("Balance: unavailable right now").length - 1 === 3, textOf(created));
   const again = await expectReply("/groupwallet again shows the same wallet", U.owner, A, "/groupwallet", "Group Launch Wallet", { timeout: 25_000 });
   check("...without making a new one", addressIn(again) === groupSol && !textOf(again).includes("Created a new wallet."), textOf(again));
   const balance = await expectReply("a plain member can check the group's balance", U.member, A, "/groupbalance", "Group Launch Wallet", { timeout: 25_000 });
   check("...of the same wallet, unavailable while the RPC is down", addressIn(balance) === groupSol && textOf(balance).includes("unavailable"), textOf(balance));
 
-  const evm = await expectReply("the group's owner creates its EVM wallet", U.owner, A, "/rhgroupwallet", "Created a new wallet.", { timeout: 25_000 });
-  groupEvm = addressIn(evm);
-  check("...with an EVM address", /^0x[0-9a-fA-F]{40}$/.test(groupEvm ?? ""), groupEvm);
+  const evm = await expectReply("/rhgroupwallet shows the EVM wallet /groupwallet made", U.owner, A, "/rhgroupwallet", "Robinhood Group Wallet", { timeout: 25_000 });
+  check("...the same address, not a new one", addressIn(evm) === groupEvm && !textOf(evm).includes("Created a new wallet."), textOf(evm));
   const evmBalance = await expectReply("a plain member can check it with /rhgroupbalance", U.member, A, "/rhgroupbalance", "Robinhood Group Wallet", { timeout: 25_000 });
   check("...the same address", addressIn(evmBalance) === groupEvm, textOf(evmBalance));
   const ely = await expectReply("/elygroupwallet shows the same EVM wallet for Elysium", U.admin, A, "/elygroupwallet", "Elysium Group Wallet", { timeout: 25_000 });
@@ -967,6 +995,29 @@ await scenario("launching every launchpad (DRY_RUN)", async () => {
 });
 
 // ======================================================================================== fee settings
+await scenario("Telegram rate limits, and launches that went through", async () => {
+  const before = rateLimited.length;
+  rateLimits.push({ match: /^<b>VoidLauncher<\/b>/, retryAfter: 1, times: 1 });
+  await expectReply("a reply Telegram rate-limits is sent again once Telegram allows", U.member, A, "/help", "VoidLauncher", { timeout: 15_000 });
+  check("...after Telegram refused it once", rateLimited.length === before + 1, `${rateLimited.length - before} refused`);
+
+  rateLimits.push({ match: /Would launch Shot Pump/, retryAfter: 1, times: 1 });
+  const mark = calls.length;
+  await launchDry("a launch whose result Telegram rate-limits", U.admin, A, `/launchgroup ${P}`, "group", P, "Shot Pump");
+  check("...the result is sent again, and the launch ran once", runsSince(mark, P) === 1, `${runsSince(mark, P)} runs`);
+
+  // A wait longer than the bot will sit out: the result can't be delivered. The launch has still gone through, so the
+  // job must not be queued again, which on a live launch would launch a second coin and spend again.
+  rateLimits.push({ match: /Would launch Shot Pump/, retryAfter: 120, times: 1 });
+  const card = await expectReply("a launch whose result Telegram won't take: the spend card", U.admin, A, `/launchgroup ${P}`, "Confirm Launch Spend", { timeout: 25_000 });
+  const lost = calls.length;
+  tap(U.admin, A, `confirm_launch:group:${P}`, { messageId: card?.result?.message_id });
+  await maybeFind(lost, (c) => c.method === "sendMessage" && textOf(c).includes(`dry launch job #`) && textOf(c).includes(`for #${P}.`), 20_000);
+  await sleep(12_000);
+  check("...the launch ran once and was not queued again", runsSince(lost, P) === 1, `${runsSince(lost, P)} runs`);
+  check("...and no 'failed, will retry' notice for a launch that went through", !calls.slice(lost).some((c) => inChat(A)(c) && textOf(c).includes("failed and will retry")));
+});
+
 await scenario("cashback and fee sharing", async () => {
   const settings = await expectReply("/feesettings shows an idea's settings to its group", U.member, A, `/feesettings ${P}`, `Fee Settings #${P}`);
   check("...and when it says to use the buttons below, there are buttons", !textOf(settings).includes("Use the buttons below") || buttonsOf(settings).length > 0, "no buttons on the message");

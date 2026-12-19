@@ -145,8 +145,26 @@ import {
   type GrinderSubmitResult
 } from "./grinderApi.js";
 import { groupMoveNotice, groupMoveSummary, isBasicGroupChatId, upgradedChatIdFrom, walletChainLabel } from "./groupMigration.js";
+import { withTelegramRetry } from "./telegramRetry.js";
 
 const bot = new Telegraf(config.TELEGRAM_BOT_TOKEN);
+// Telegraf makes a new client for every update (ctx.telegram, which ctx.reply uses) besides bot.telegram, which the
+// launch worker uses. Both wait out Telegram's rate limits instead of dropping the message. A handler waits less, since
+// Telegraf gives each update 90 seconds; the worker can wait longer for a launch's result to get through.
+retryRateLimits(bot.telegram, { attempts: 5, maxWaitSeconds: 60 });
+bot.use((ctx, next) => {
+  retryRateLimits(ctx.telegram, { attempts: 3, maxWaitSeconds: 30 });
+  return next();
+});
+
+function retryRateLimits(telegram: Telegraf["telegram"], limits: { attempts: number; maxWaitSeconds: number }): void {
+  const callApi = telegram.callApi.bind(telegram) as (...args: unknown[]) => Promise<unknown>;
+  telegram.callApi = ((method: string, payload: unknown, options?: unknown) =>
+    withTelegramRetry(() => callApi(method, payload, options), {
+      ...limits,
+      onRetry: (waitSeconds, attempt) => logInfo("telegram_rate_limited", { method, waitSeconds, attempt })
+    })) as typeof telegram.callApi;
+}
 const drafts = new Map<string, Draft>();
 const rejectionDrafts = new Map<string, RejectionDraft>();
 const activeLaunches = new Set<string>();
@@ -308,14 +326,73 @@ bot.command("groupwallet", async (ctx) => {
   }
   if (!(await isBotAdmin(ctx))) return ctx.reply("Admin command only.");
 
-  try {
-    const wallet = await getOrCreatePumpPortalWallet("group", String(ctx.chat.id));
-    // The address is what people need to fund the wallet, so a failed balance lookup still shows it.
-    await replyWallet(ctx, "Group Launch Wallet", await withBalance(wallet).catch((error) => withBalanceError(wallet, error)));
-  } catch (error) {
-    return ctx.reply(formatError(error), telegramReplyOptions);
-  }
+  const chatId = String(ctx.chat.id);
+  // One chain's wallet failing (PumpPortal down, say) shouldn't hide the others. The address is what people need to fund
+  // a wallet, so a failed balance lookup still shows it.
+  const [solana, evm] = await Promise.allSettled([
+    getOrCreatePumpPortalWallet("group", chatId).then((wallet) => withBalance(wallet).catch((error) => withBalanceError(wallet, error))),
+    getOrCreateRobinhoodWallet("group", chatId)
+  ]);
+  if (solana.status === "rejected" && evm.status === "rejected") return ctx.reply(formatError(solana.reason), telegramReplyOptions);
+
+  const [robinhood, elysium] =
+    evm.status === "fulfilled"
+      ? await Promise.all([
+          withEthBalance(evm.value).catch((error) => withBalanceError(evm.value, error)),
+          elysiumEnabled() ? withHypeBalance(evm.value).catch((error) => withBalanceError(evm.value, error)) : undefined
+        ])
+      : [undefined, undefined];
+
+  const sections = [
+    walletSection("Solana", "Pump.fun, Bonk, Bags", solana, solana.status === "fulfilled" ? solana.value : undefined, "SOL"),
+    walletSection("Robinhood Chain", undefined, evm, robinhood, "ETH"),
+    // Already said under Robinhood Chain, if this run made it.
+    elysiumEnabled() ? walletSection("Elysium", "same address as Robinhood Chain", evm, elysium && { ...elysium, created: false }, "HYPE") : undefined
+  ].filter(Boolean);
+  const copyButtons = [
+    solana.status === "fulfilled" && !solana.value.keyError ? copyButton("Copy SOL address", solana.value.address) : undefined,
+    evm.status === "fulfilled" && !evm.value.keyError
+      ? copyButton(elysiumEnabled() ? "Copy Robinhood / Elysium address" : "Copy Robinhood address", evm.value.address)
+      : undefined
+  ].filter((button): button is InlineKeyboardButton => button !== undefined);
+
+  const text = [
+    "<b>Group Launch Wallets</b>",
+    "",
+    sections.join("\n\n"),
+    "",
+    `Tap an address to copy it. Send each chain its own coin: SOL on Solana, ETH on Robinhood Chain${elysiumEnabled() ? ", HYPE on Elysium" : ""}. ` +
+      "Private keys are encrypted and never shown in Telegram.",
+    `One chain at a time: /groupbalance, /rhgroupbalance${elysiumEnabled() ? ", /elygroupwallet" : ""}`
+  ].join("\n");
+  await ctx.reply(text, { ...telegramReplyOptions, reply_markup: { inline_keyboard: copyButtons.map((button) => [button]) } });
 });
+
+/** One chain in /groupwallet's list. `wallet` is the wallet, `shown` the same wallet with that chain's balance. */
+function walletSection(
+  chain: string,
+  note: string | undefined,
+  wallet: PromiseSettledResult<WalletView>,
+  shown: WalletView | undefined,
+  unit: "SOL" | "ETH" | "HYPE"
+): string {
+  const heading = `<b>${chain}</b>${note ? ` · ${note}` : ""}`;
+  if (wallet.status === "rejected" || !shown) {
+    return [heading, `Couldn't set up this wallet: ${escapeHtml(wallet.status === "rejected" ? userErrorText(wallet.reason) : "unknown error")}`].join("\n");
+  }
+  const amount = unit === "SOL" ? shown.balanceSol : unit === "ETH" ? shown.balanceEth : shown.balanceHype;
+  return [
+    heading,
+    shown.created ? "Created a new wallet." : undefined,
+    `Address: <code>${escapeHtml(shown.address)}</code>`,
+    amount !== undefined
+      ? `Balance: <b>${amount.toFixed(6)} ${unit}</b>`
+      : `Balance: unavailable right now${shown.balanceError ? ` (${escapeHtml(shown.balanceError)})` : ""}`,
+    shown.keyError ? `&#9888; <b>Don't deposit here yet.</b> ${escapeHtml(shown.keyError)}` : undefined
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
 
 bot.command("groupbalance", async (ctx) => {
   if (ctx.chat?.type !== "group" && ctx.chat?.type !== "supergroup") {
@@ -2084,6 +2161,7 @@ async function executeLaunchJob(job: {
   }
 
   activeLaunches.add(lockKey);
+  let launched = false;
   try {
     const proposal = await getProposal(job.proposalId);
     if (!proposal) throw new Error(`Proposal #${job.proposalId} not found.`);
@@ -2111,13 +2189,16 @@ async function executeLaunchJob(job: {
       await assertApiLaunchReady(proposal);
     }
 
-    const progressMessage = await bot.telegram.sendMessage(
-      job.chatId,
-      config.DRY_RUN
-        ? `🧪 <b>Running queued dry launch job #${job.id} for #${job.proposalId}...</b>`
-        : `🚀 <b>Running queued launch job #${job.id} for #${job.proposalId}...</b>\nThis can take a moment while metadata uploads.`,
-      telegramReplyOptions
-    );
+    // Only a courtesy: a launch shouldn't wait on, or fail over, a message Telegram won't take right now.
+    const progressMessage = await bot.telegram
+      .sendMessage(
+        job.chatId,
+        config.DRY_RUN
+          ? `🧪 <b>Running queued dry launch job #${job.id} for #${job.proposalId}...</b>`
+          : `🚀 <b>Running queued launch job #${job.id} for #${job.proposalId}...</b>\nThis can take a moment while metadata uploads.`,
+        telegramReplyOptions
+      )
+      .catch((error) => void logError("launch_progress_message_failed", error, { jobId: job.id }));
 
     const attemptId = await createLaunchAttempt({
       proposalId: proposal.id,
@@ -2131,43 +2212,88 @@ async function executeLaunchJob(job: {
     let result: LaunchResult;
     try {
       result = await runQueuedLaunch(proposal, job.mode, job.chatId, job.actorId);
-      await finishLaunchAttempt(attemptId, { status: "success", signature: result.signature, mint: result.mint });
     } catch (error) {
       await finishLaunchAttempt(attemptId, { status: "failed", error: error instanceof Error ? error.message : String(error) });
       throw error;
     }
 
-    if (!result.dryRun) await markLaunched(job.proposalId, result.signature);
-    await completeLaunchJob(job.id, result.signature, result.mint);
-    await createAuditLog({
-      action: `launch_job_${job.mode}_success`,
-      actorId: job.actorId,
-      chatId: job.chatId,
-      proposalId: job.proposalId,
-      details: { jobId: job.id, signature: result.signature, mint: result.mint, payerAddress }
-    });
-
-    await bot.telegram.deleteMessage(job.chatId, progressMessage.message_id).catch(() => undefined);
-    await bot.telegram.sendMessage(job.chatId, launchMessage(result), {
-      ...telegramReplyOptions,
-      ...(launchKeyboard(result) ? { reply_markup: { inline_keyboard: launchKeyboard(result)! } } : {})
-    });
+    // The coin is launched and the wallet has paid. Nothing from here on may send the job back to the queue: a retry
+    // would launch a second coin and spend again. So these steps are tried on their own, and a failure is logged.
+    launched = true;
+    await recordLaunch(job, proposal, result, attemptId, payerAddress);
+    if (progressMessage) await bot.telegram.deleteMessage(job.chatId, progressMessage.message_id).catch(() => undefined);
+    await bot.telegram
+      .sendMessage(job.chatId, launchMessage(result), {
+        ...telegramReplyOptions,
+        ...(launchKeyboard(result) ? { reply_markup: { inline_keyboard: launchKeyboard(result)! } } : {})
+      })
+      .catch((error) => logError("launch_result_message_failed", error, { jobId: job.id, proposalId: job.proposalId, mint: result.mint }));
   } catch (error) {
+    if (launched) {
+      logError("launch_after_success_failed", error, { jobId: job.id, proposalId: job.proposalId });
+      return;
+    }
     const message = userErrorText(error);
     const retryable = isRetryableLaunchJobError(error);
     await failLaunchJob(job.id, message, config.LAUNCH_RETRY_DELAY_MS, retryable ? config.LAUNCH_JOB_MAX_ATTEMPTS : 0);
     logError("launch_job_failed", error, { jobId: job.id, proposalId: job.proposalId, mode: job.mode, retryable });
-    await bot.telegram.sendMessage(
-      job.chatId,
-      formatError(
-        retryable
-          ? `Launch job #${job.id} failed and will retry if attempts remain:\n${message}`
-          : `Launch job #${job.id} failed and will not retry automatically:\n${message}`
-      ),
-      telegramReplyOptions
-    );
+    await bot.telegram
+      .sendMessage(
+        job.chatId,
+        formatError(
+          retryable
+            ? `Launch job #${job.id} failed and will retry if attempts remain:\n${message}`
+            : `Launch job #${job.id} failed and will not retry automatically:\n${message}`
+        ),
+        telegramReplyOptions
+      )
+      .catch((sendError) => logError("launch_failure_message_failed", sendError, { jobId: job.id }));
   } finally {
     activeLaunches.delete(lockKey);
+  }
+}
+
+/**
+ * Records a launch that went through. The database can be briefly unreachable when the bot is busy, so each write is
+ * tried a few times. If one still fails, the job stays "running" until failStaleLaunchJobs marks it interrupted: never
+ * queued again, so the coin isn't launched twice.
+ */
+async function recordLaunch(
+  job: { id: number; proposalId: number; mode: LaunchMode; chatId: string; actorId?: number },
+  proposal: Proposal,
+  result: LaunchResult,
+  attemptId: number,
+  payerAddress: string | undefined
+): Promise<void> {
+  const steps: [string, () => Promise<unknown>][] = [
+    ["attempt", () => finishLaunchAttempt(attemptId, { status: "success", signature: result.signature, mint: result.mint })],
+    ["proposal", () => (result.dryRun ? Promise.resolve() : markLaunched(proposal.id, result.signature))],
+    ["job", () => completeLaunchJob(job.id, result.signature, result.mint)],
+    [
+      "audit",
+      () =>
+        createAuditLog({
+          action: `launch_job_${job.mode}_success`,
+          actorId: job.actorId,
+          chatId: job.chatId,
+          proposalId: job.proposalId,
+          details: { jobId: job.id, signature: result.signature, mint: result.mint, payerAddress }
+        })
+    ]
+  ];
+  for (const [step, write] of steps) {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await write();
+        break;
+      } catch (error) {
+        if (attempt >= 4) {
+          logError("launch_record_failed", error, { step, jobId: job.id, proposalId: job.proposalId, signature: result.signature, mint: result.mint });
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
+      }
+    }
   }
 }
 
