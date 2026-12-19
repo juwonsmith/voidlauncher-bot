@@ -15,8 +15,12 @@ import {
   canManageIdea,
   canViewIdea,
   ideaRefusal,
+  API_LAUNCHPAD_REFUSED,
+  PERSONAL_LAUNCHPAD_REFUSED,
   launchJobRefusal,
   launchRefusal,
+  launchStateRefusal,
+  launchpadSupportsMode,
   type Actor
 } from "../src/launchPolicy.js";
 
@@ -182,5 +186,41 @@ describe("canCancelConfirmation: backing out of a spend card", () => {
   it("refuses a stranger and a plain member", () => {
     assert.equal(canCancelConfirmation(stranger, idea), false);
     assert.equal(canCancelConfirmation(ourMember, idea), false);
+  });
+});
+
+describe("launchpadSupportsMode: which wallet can sign which launchpad", () => {
+  it("lets a group wallet launch anywhere", () => {
+    for (const launchpad of ["pumpfun", "bonk", "bags", "robinhood", "elysium"] as const) {
+      assert.equal(launchpadSupportsMode("group", launchpad), true, launchpad);
+    }
+  });
+  it("lets a personal wallet launch Pump.fun, Robinhood Chain and Elysium only", () => {
+    assert.deepEqual(
+      (["pumpfun", "bonk", "bags", "robinhood", "elysium"] as const).filter((launchpad) => launchpadSupportsMode("personal", launchpad)),
+      ["pumpfun", "robinhood", "elysium"]
+    );
+  });
+  it("lets the API signer launch Pump.fun and Bonk only", () => {
+    assert.deepEqual(
+      (["pumpfun", "bonk", "bags", "robinhood", "elysium"] as const).filter((launchpad) => launchpadSupportsMode("api", launchpad)),
+      ["pumpfun", "bonk"]
+    );
+  });
+});
+
+describe("launchStateRefusal: whether an idea can be launched at all", () => {
+  const ready = { id: 7, status: "approved" as const, launchpad: "pumpfun" as const };
+  it("allows an approved idea", () => assert.equal(launchStateRefusal("group", ready), undefined));
+  it("refuses a pending idea", () => assert.match(launchStateRefusal("group", { ...ready, status: "pending" })!, /must be approved/));
+  it("refuses a launched idea", () => assert.match(launchStateRefusal("group", { ...ready, status: "launched" })!, /already launched/));
+  it("refuses a rejected idea", () => assert.match(launchStateRefusal("group", { ...ready, status: "rejected" })!, /rejected/));
+  it("refuses Launch Me on Bonk and Bags", () => {
+    assert.equal(launchStateRefusal("personal", { ...ready, launchpad: "bonk" }), PERSONAL_LAUNCHPAD_REFUSED);
+    assert.equal(launchStateRefusal("personal", { ...ready, launchpad: "bags" }), PERSONAL_LAUNCHPAD_REFUSED);
+  });
+  it("refuses an API launch on Bags and EVM", () => {
+    assert.equal(launchStateRefusal("api", { ...ready, launchpad: "bags" }), API_LAUNCHPAD_REFUSED);
+    assert.equal(launchStateRefusal("api", { ...ready, launchpad: "elysium" }), API_LAUNCHPAD_REFUSED);
   });
 });

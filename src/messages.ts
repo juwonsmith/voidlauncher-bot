@@ -127,9 +127,10 @@ export function proposalKeyboard(proposal: Proposal, options: { apiLaunch?: bool
         { text: "Launch Me", callback_data: `launch_me:${proposal.id}` }
       ]);
     } else {
+      // Personal launches sign Pump.fun only on Solana (see launchpadSupportsMode).
       rows.push([
         { text: "Launch Group", callback_data: `launch_group:${proposal.id}` },
-        { text: "Launch Me", callback_data: `launch_me:${proposal.id}` },
+        ...(proposal.launchpad === "pumpfun" ? [{ text: "Launch Me", callback_data: `launch_me:${proposal.id}` }] : []),
         ...(options.apiLaunch ? [{ text: "Launch API", callback_data: `launch:${proposal.id}` }] : [])
       ]);
     }

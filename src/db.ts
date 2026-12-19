@@ -619,13 +619,15 @@ export async function moveProposalsToChat(fromChatId: string, toChatId: string):
   return result.rowCount ?? 0;
 }
 
-export async function approveProposal(id: number, adminId: number): Promise<Proposal | undefined> {
+/** Approves a pending idea. `approved` is false when it wasn't pending: already approved, launched or rejected, or gone. */
+export async function approveProposal(id: number, adminId: number): Promise<{ proposal: Proposal | undefined; approved: boolean }> {
   await databaseReady;
   const result = await pool.query(
     "UPDATE proposals SET status = 'approved', approved_by = $1, approved_at = NOW() WHERE id = $2 AND status = 'pending' RETURNING *",
     [adminId, id]
   );
-  return result.rows[0] ? mapProposal(result.rows[0]) : getProposal(id);
+  if (result.rows[0]) return { proposal: mapProposal(result.rows[0]), approved: true };
+  return { proposal: await getProposal(id), approved: false };
 }
 
 export async function rejectProposal(id: number, reason: string): Promise<Proposal | undefined> {

@@ -25,7 +25,8 @@ export const ideaSchema = z.object({
     .optional(),
   devBuySol: z.number().positive().max(5).optional(),
   // ETH on Robinhood Chain, HYPE on Elysium.
-  devBuyEth: z.number().positive().max(50).optional(),
+  // 0 launches with no initial buy (Pons' launchToken, Elysium's plain createLaunch).
+  devBuyEth: z.number().min(0).max(50).optional(),
   pairAsset: z
     .string()
     .trim()
@@ -68,8 +69,8 @@ export function parseIdea(text: string): CoinIdeaInput {
     telegram: optional(fields.get("telegram")),
     twitter: optional(fields.get("twitter") ?? fields.get("x")),
     image: optional(fields.get("image")),
-    devBuySol: fields.get("devbuysol") ? Number(fields.get("devbuysol")) : undefined,
-    devBuyEth: fields.get("devbuyeth") ?? fields.get("devbuyhype") ? Number(fields.get("devbuyeth") ?? fields.get("devbuyhype")) : undefined,
+    devBuySol: parseAmount("DevBuySol", fields.get("devbuysol")),
+    devBuyEth: fields.has("devbuyeth") ? parseAmount("DevBuyEth", fields.get("devbuyeth")) : parseAmount("DevBuyHype", fields.get("devbuyhype")),
     pairAsset: optional(fields.get("pair") ?? fields.get("pairasset")),
     holderRewardBps: parseRewardPercent(fields.get("holderrewards") ?? fields.get("rewards")),
     pumpfunCashback: parseOptionalBoolean(fields.get("cashback") ?? fields.get("pumpfuncashback")),
@@ -77,6 +78,14 @@ export function parseIdea(text: string): CoinIdeaInput {
   };
 
   return ideaSchema.parse(rawIdea);
+}
+
+/** An amount field. Number("abc") is NaN, which zod reports without saying which field it was. */
+function parseAmount(field: string, value: string | undefined): number | undefined {
+  if (!value) return undefined;
+  const amount = Number(value);
+  if (!Number.isFinite(amount)) throw new Error(`${field} must be a number, like 0.01.`);
+  return amount;
 }
 
 /** "1%", "1" or "3%" -> basis points. */

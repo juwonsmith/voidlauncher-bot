@@ -5,7 +5,7 @@
 // - an admin of the group an idea came from, who can act on that idea, inside that group;
 // - the idea's creator, from a DM with the bot or from the idea's own group.
 // Being an admin of some group means nothing by itself: anyone can create a group and add the bot.
-import type { Proposal } from "./types.js";
+import type { Launchpad, Proposal } from "./types.js";
 
 export type LaunchMode = "api" | "group" | "personal";
 
@@ -73,6 +73,28 @@ export function canEditIdeaSettings(actor: Actor, idea: IdeaOrigin & IdeaAuthor 
 /** Backing out of a spend card. */
 export function canCancelConfirmation(actor: Actor, idea: IdeaOrigin & IdeaAuthor): boolean {
   return canManageIdea(actor, idea) || creatorMayActHere(actor, idea);
+}
+
+/**
+ * Which wallet can launch on which launchpad. The live preflights refuse the rest, so the bot shouldn't offer them:
+ * personal launches sign Pump.fun and EVM launches only, and API launches (the operator's signer) can't do Bags or EVM.
+ */
+export function launchpadSupportsMode(mode: LaunchMode, launchpad: Launchpad): boolean {
+  if (mode === "group") return true;
+  if (mode === "personal") return launchpad === "pumpfun" || launchpad === "robinhood" || launchpad === "elysium";
+  return launchpad === "pumpfun" || launchpad === "bonk";
+}
+
+export const PERSONAL_LAUNCHPAD_REFUSED = "Launch Me works for Pump.fun, Robinhood Chain and Elysium ideas. Use Launch Group for this one.";
+export const API_LAUNCHPAD_REFUSED = "API launches work for Pump.fun and Bonk ideas. Use Launch Group for this one.";
+
+/** Why this idea can't be launched in this mode at all, whoever asks, or undefined if it can. */
+export function launchStateRefusal(mode: LaunchMode, idea: Pick<Proposal, "id" | "status" | "launchpad">): string | undefined {
+  if (idea.status === "pending") return `Proposal #${idea.id} must be approved first.`;
+  if (idea.status === "launched") return `Proposal #${idea.id} has already launched.`;
+  if (idea.status === "rejected") return `Proposal #${idea.id} was rejected.`;
+  if (!launchpadSupportsMode(mode, idea.launchpad)) return mode === "personal" ? PERSONAL_LAUNCHPAD_REFUSED : API_LAUNCHPAD_REFUSED;
+  return undefined;
 }
 
 /** Why this person can't start this kind of launch here, or undefined if they can. */

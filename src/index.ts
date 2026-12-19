@@ -117,6 +117,7 @@ import {
   ideaRefusal,
   launchJobRefusal,
   launchRefusal,
+  launchStateRefusal,
   type Actor,
   type LaunchMode
 } from "./launchPolicy.js";
@@ -212,6 +213,8 @@ interface Draft {
   forcedStep?: DraftStep;
   /** Every message the wizard sent for this draft. Its buttons only work on these. */
   messageIds: Set<number>;
+  /** Started in a group rather than a DM. */
+  inGroup?: boolean;
 }
 
 interface RejectionDraft {
@@ -548,6 +551,11 @@ bot.command("idea", async (ctx) => {
     }
 
     const idea = parseIdea(ctx.message.text);
+    assertLaunchpadOn(idea.launchpad);
+    if (idea.pumpfunFeeShares !== undefined) {
+      if (idea.launchpad !== "pumpfun") throw new Error("FeeShares only applies to Pump.fun ideas.");
+      idea.pumpfunFeeShares = normalizeFeeShareSetting(idea.pumpfunFeeShares);
+    }
     if (!senderChatOf(ctx)) await assertCanSubmitIdea(from.id);
     const proposal = await createProposal(idea, from.id, from.username, String(ctx.chat.id));
 
@@ -569,7 +577,10 @@ bot.command("skip", async (ctx) => {
 
 bot.command("cancel", async (ctx) => {
   const key = draftKey(ctx);
-  if (key) drafts.delete(key);
+  const cancelledDraft = key ? drafts.delete(key) : false;
+  const cancelledRejection = key ? rejectionDrafts.delete(key) : false;
+  if (!cancelledDraft && !cancelledRejection) return ctx.reply("No active draft to cancel.");
+  if (!cancelledDraft) return ctx.reply("Rejection cancelled.");
   return ctx.reply("Draft cancelled.");
 });
 
@@ -738,7 +749,7 @@ bot.command("localprobe", async (ctx) => {
     const signer = await (
       walletMode.toLowerCase() === "me"
         ? getWalletSecretBase58("user", String(ctx.from?.id))
-        : getWalletSecretBase58("group", String(ctx.chat?.id))
+        : getWalletSecretBase58("group_portal", String(ctx.chat?.id))
     );
     const result = await probePumpPortalLocalCreate(proposal, signer.address, amountOverride);
     return ctx.reply(
@@ -768,6 +779,7 @@ bot.command("approve", async (ctx) => {
   const pendingProposal = await getProposal(id);
   if (!pendingProposal) return ctx.reply(`Proposal #${id} not found.`);
   if (!canManageIdea(await actorFrom(ctx), pendingProposal)) return ctx.reply(ideaRefusal(pendingProposal));
+  if (pendingProposal.status !== "pending") return ctx.reply(alreadyDecided(pendingProposal));
   if (!pendingProposal.image) {
     return ctx.reply(`Proposal #${id} has no image. Reject it or ask for a new proposal with an image.`);
   }
@@ -775,9 +787,9 @@ bot.command("approve", async (ctx) => {
   // Fetching a creator's image can take a while, and updates are handled in batches: don't hold up other chats.
   inBackground(ctx, "approve_failed", async () => {
     await assertApprovalImageValid(pendingProposal);
-    const proposal = await approveProposal(id, ctx.from.id);
+    const { proposal, approved } = await approveProposal(id, ctx.from.id);
     if (!proposal) return void (await ctx.reply(`Proposal #${id} not found.`));
-    if (proposal.status !== "approved") return void (await ctx.reply(`Proposal #${id} is ${proposal.status}.`));
+    if (!approved) return void (await ctx.reply(alreadyDecided(proposal)));
     audit(ctx, "proposal_approved", id, { launchpad: proposal.launchpad, devBuySol: proposal.devBuySol ?? config.DEFAULT_DEV_BUY_SOL });
 
     const nextStep =
@@ -859,7 +871,13 @@ bot.command("cashback", async (ctx) => {
   if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
   if (!(await canEditProposalSettings(ctx, proposal))) return ctx.reply(SETTINGS_REFUSED);
   if (proposal.launchpad !== "pumpfun") return ctx.reply("Cashback only applies to Pump.fun proposals.");
-  const enabled = parseOnOff(value);
+  if (settingsLocked(proposal)) return ctx.reply(settingsLocked(proposal)!);
+  let enabled: boolean;
+  try {
+    enabled = parseOnOff(value);
+  } catch (error) {
+    return ctx.reply(formatError(error), telegramReplyOptions);
+  }
   const updated = await updateProposalCashback(id, enabled);
   audit(ctx, "cashback_updated", id, { enabled });
   await announceSettingsChange(ctx, updated ?? proposal);
@@ -877,6 +895,7 @@ bot.command("setfees", async (ctx) => {
   if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
   if (!(await canEditProposalSettings(ctx, proposal))) return ctx.reply(SETTINGS_REFUSED);
   if (proposal.launchpad !== "pumpfun") return ctx.reply("Fee sharing only applies to Pump.fun proposals.");
+  if (settingsLocked(proposal)) return ctx.reply(settingsLocked(proposal)!);
   let feeShares: string | undefined;
   try {
     feeShares = normalizeFeeShareSetting(value);
@@ -1205,6 +1224,10 @@ bot.action(/^approve:(\d+)$/, async (ctx) => {
     await safeAnswerCallback(ctx, ideaRefusal(pendingProposal));
     return;
   }
+  if (pendingProposal.status !== "pending") {
+    await safeAnswerCallback(ctx, alreadyDecided(pendingProposal));
+    return;
+  }
 
   await safeAnswerCallback(ctx, "Approving...");
   inBackground(ctx, "approve_failed", () => validateAndApproveFromButton(ctx, id, ctx.from.id));
@@ -1278,6 +1301,7 @@ bot.action(/^cashback_toggle:(\d+)$/, async (ctx) => {
   const proposal = await getProposal(Number(ctx.match[1]));
   if (!proposal) return safeAnswerCallback(ctx, "Proposal not found.");
   if (!(await canEditProposalSettings(ctx, proposal))) return safeAnswerCallback(ctx, SETTINGS_REFUSED);
+  if (settingsLocked(proposal)) return safeAnswerCallback(ctx, settingsLocked(proposal)!);
   const updated = await updateProposalCashback(proposal.id, !proposal.pumpfunCashback);
   audit(ctx, "cashback_updated", proposal.id, { enabled: updated?.pumpfunCashback ?? !proposal.pumpfunCashback });
   await announceSettingsChange(ctx, updated ?? proposal);
@@ -1289,8 +1313,9 @@ bot.action(/^fees_menu:(\d+)$/, async (ctx) => {
   const proposal = await getProposal(Number(ctx.match[1]));
   if (!proposal) return safeAnswerCallback(ctx, "Proposal not found.");
   if (!(await canEditProposalSettings(ctx, proposal))) return safeAnswerCallback(ctx, SETTINGS_REFUSED);
+  if (settingsLocked(proposal)) return safeAnswerCallback(ctx, settingsLocked(proposal)!);
   await safeAnswerCallback(ctx, "Fee settings.");
-  await ctx.reply(feeSettingsMessage(proposal), {
+  await ctx.reply(feeSettingsMessage(proposal, true), {
     ...telegramReplyOptions,
     reply_markup: {
       inline_keyboard: [
@@ -1314,6 +1339,7 @@ bot.action(/^fees_custom_prompt:(\d+)$/, async (ctx) => {
   const proposal = await getProposal(Number(ctx.match[1]));
   if (!proposal) return safeAnswerCallback(ctx, "Proposal not found.");
   if (!(await canEditProposalSettings(ctx, proposal))) return safeAnswerCallback(ctx, SETTINGS_REFUSED);
+  if (settingsLocked(proposal)) return safeAnswerCallback(ctx, settingsLocked(proposal)!);
 
   await safeAnswerCallback(ctx, "Send custom split.");
   await ctx.reply(
@@ -1336,6 +1362,7 @@ bot.action(/^fees_set:(\d+):(.+)$/, async (ctx) => {
   const proposal = await getProposal(Number(ctx.match[1]));
   if (!proposal) return safeAnswerCallback(ctx, "Proposal not found.");
   if (!(await canEditProposalSettings(ctx, proposal))) return safeAnswerCallback(ctx, SETTINGS_REFUSED);
+  if (settingsLocked(proposal)) return safeAnswerCallback(ctx, settingsLocked(proposal)!);
   let feeShares: string | undefined;
   try {
     feeShares = normalizeFeeShareSetting(ctx.match[2]);
@@ -1424,7 +1451,13 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
     }
 
     if (action.startsWith("devbuy:")) {
-      const amount = Number(action.split(":")[1]);
+      let amount: number;
+      try {
+        amount = parseInitialBuy(action.split(":")[1], draft.data.launchpad);
+      } catch (error) {
+        await ctx.answerCbQuery(error instanceof Error ? error.message : "Invalid amount.");
+        return;
+      }
       if (isEvmLaunchpad(draft.data.launchpad)) draft.data.devBuyEth = amount;
       else draft.data.devBuySol = amount;
       await ctx.answerCbQuery("Dev buy set.");
@@ -1434,8 +1467,12 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
 
     if (action === "devbuy_custom") {
       await ctx.answerCbQuery("Send custom amount.");
-      const unit = isEvmLaunchpad(draft.data.launchpad) ? evmNativeSymbol(draft.data.launchpad) : "SOL";
-      const prompt = await ctx.reply(`Send any positive ${unit} amount for initial buy. Example: <code>0.2</code>`, telegramReplyOptions);
+      const prompt = await ctx.reply(
+        isEvmLaunchpad(draft.data.launchpad)
+          ? `Send the ${evmNativeSymbol(draft.data.launchpad)} amount for the initial buy, or 0 for none. Example: <code>0.2</code>`
+          : "Send any positive SOL amount for initial buy. Example: <code>0.2</code>",
+        telegramReplyOptions
+      );
       draft.promptMessageId = prompt.message_id;
       draft.messageIds.add(prompt.message_id);
       return;
@@ -1498,7 +1535,9 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
 
     if (action === "fees_percent_custom") {
       await ctx.answerCbQuery("Reply with percent.");
-      await ctx.reply("Reply with a custom percent from 1 to 99. Example: <code>35</code>", telegramReplyOptions);
+      const prompt = await ctx.reply("Reply with a custom percent from 1 to 99. Example: <code>35</code>", telegramReplyOptions);
+      draft.promptMessageId = prompt.message_id;
+      draft.messageIds.add(prompt.message_id);
       return;
     }
 
@@ -1517,7 +1556,11 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
     }
 
     if (action === "group_tg") {
-      const username = ctx.chat && "username" in ctx.chat ? ctx.chat.username : undefined;
+      if (ctx.chat?.type !== "group" && ctx.chat?.type !== "supergroup") {
+        await ctx.answerCbQuery("Reply with your community link instead.");
+        return;
+      }
+      const username = "username" in ctx.chat ? ctx.chat.username : undefined;
       if (!username) {
         await ctx.answerCbQuery("This group has no public @username.");
         return;
@@ -1571,7 +1614,8 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
 
     await ctx.answerCbQuery("Unknown action.");
   } catch (error) {
-    await ctx.answerCbQuery("Check the message.");
+    // The branch that failed has usually answered the press already, and Telegram refuses a second answer.
+    await safeAnswerCallback(ctx, "Check the message.");
     await ctx.reply(formatError(error), telegramReplyOptions);
   }
 });
@@ -1722,7 +1766,7 @@ function pressedButtonIsOnMessage(ctx: Context): boolean {
 async function confirmFromCommand(ctx: Context, mode: LaunchMode, id: number): Promise<void> {
   const proposal = await getProposal(id);
   if (!proposal) return void (await ctx.reply(`Proposal #${id} not found.`));
-  const refusal = launchRefusal(mode, await actorFrom(ctx), proposal, isGroupChat(ctx));
+  const refusal = launchRefusal(mode, await actorFrom(ctx), proposal, isGroupChat(ctx)) ?? spendCardRefusal(mode, proposal);
   if (refusal) return void (await ctx.reply(refusal));
   await sendLaunchConfirmation(ctx, mode, id);
 }
@@ -1730,10 +1774,18 @@ async function confirmFromCommand(ctx: Context, mode: LaunchMode, id: number): P
 async function confirmFromButton(ctx: Context, mode: LaunchMode, id: number): Promise<void> {
   const proposal = await getProposal(id);
   if (!proposal) return void (await safeAnswerCallback(ctx, "Proposal not found."));
-  const refusal = launchRefusal(mode, await actorFrom(ctx), proposal, isGroupChat(ctx));
+  const refusal = launchRefusal(mode, await actorFrom(ctx), proposal, isGroupChat(ctx)) ?? spendCardRefusal(mode, proposal);
   if (refusal) return void (await safeAnswerCallback(ctx, refusal));
   await safeAnswerCallback(ctx, "Confirm spend first.");
   await sendLaunchConfirmation(ctx, mode, id);
+}
+
+/** Only offer a spend card for a launch that could go ahead: the confirm step and the live preflights refuse the rest. */
+function spendCardRefusal(mode: LaunchMode, proposal: Proposal): string | undefined {
+  const refusal = launchStateRefusal(mode, proposal);
+  if (refusal) return refusal;
+  if (proposal.launchpad === "elysium" && !elysiumEnabled()) return "Elysium launches are off on this bot right now.";
+  return undefined;
 }
 
 async function sendLaunchConfirmation(ctx: Context, mode: LaunchMode, id: number): Promise<void> {
@@ -1742,7 +1794,7 @@ async function sendLaunchConfirmation(ctx: Context, mode: LaunchMode, id: number
   if (proposal.launchpad === "elysium") {
     const planned = await planElysiumLaunch(proposal).then(
       (plan) => ({ plan, error: undefined }),
-      (error: unknown) => ({ plan: undefined, error: error instanceof Error ? error.message.split("\n")[0] : String(error) })
+      (error: unknown) => ({ plan: undefined, error: userErrorText(error).split("\n")[0] })
     );
     const plan = planned.plan;
     const devBuy = proposal.devBuyEth ?? config.DEFAULT_DEV_BUY_HYPE;
@@ -1751,7 +1803,7 @@ async function sendLaunchConfirmation(ctx: Context, mode: LaunchMode, id: number
         `<b>Confirm Launch Spend #${proposal.id}</b>`,
         "",
         `<b>${escapeHtml(proposal.name)}</b> | <code>$${escapeHtml(proposal.symbol)}</code>`,
-        `Mode: <b>${mode === "group" ? "Group Wallet" : "Personal Wallet"}</b>`,
+        `Mode: <b>${mode === "api" ? "API" : mode === "group" ? "Group Wallet" : "Personal Wallet"}</b>`,
         "Launchpad: <b>Elysium / Elysium Pairs</b>",
         `Paired with: <b>${escapeHtml(plan?.quote.symbol ?? proposal.pairAsset ?? "HYPE")}</b>`,
         `Holder rewards: <b>${(plan?.holderRewardBps ?? proposal.holderRewardBps ?? config.ELYSIUM_HOLDER_REWARD_BPS) / 100}%</b> of every trade`,
@@ -2101,7 +2153,7 @@ async function executeLaunchJob(job: {
       ...(launchKeyboard(result) ? { reply_markup: { inline_keyboard: launchKeyboard(result)! } } : {})
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = userErrorText(error);
     const retryable = isRetryableLaunchJobError(error);
     await failLaunchJob(job.id, message, config.LAUNCH_RETRY_DELAY_MS, retryable ? config.LAUNCH_JOB_MAX_ATTEMPTS : 0);
     logError("launch_job_failed", error, { jobId: job.id, proposalId: job.proposalId, mode: job.mode, retryable });
@@ -2658,7 +2710,14 @@ async function canEditProposalSettings(ctx: Context, proposal: Proposal): Promis
   return canEditIdeaSettings(await actorFrom(ctx), proposal);
 }
 
-function feeSettingsMessage(proposal: Proposal): string {
+/** The database only changes settings on ideas that haven't launched or been rejected. */
+function settingsLocked(proposal: Proposal): string | undefined {
+  if (proposal.status === "launched") return `Proposal #${proposal.id} has already launched, so its settings can't change.`;
+  if (proposal.status === "rejected") return `Proposal #${proposal.id} was rejected, so its settings can't change.`;
+  return undefined;
+}
+
+function feeSettingsMessage(proposal: Proposal, withButtons = false): string {
   const fees = feeShareLabel(proposal);
 
   return [
@@ -2669,7 +2728,9 @@ function feeSettingsMessage(proposal: Proposal): string {
     `&#127873; Cashback: <b>${proposal.pumpfunCashback ? "On" : "Off"}</b>`,
     `&#129309; Fee Share: <b>${escapeHtml(fees)}</b>`,
     "",
-    "Use the buttons below to change launch fee settings.",
+    withButtons
+      ? "Use the buttons below to change launch fee settings."
+      : `Change them with <code>/cashback ${proposal.id} on|off</code>, <code>/setfees ${proposal.id}</code> or the Fees button on the idea's card.`,
     "Fee sharing can lock Pump.fun reward distribution once configured."
   ].join("\n");
 }
@@ -2747,14 +2808,25 @@ async function validateAndApproveFromButton(ctx: Context, id: number, adminId: n
   }
 
   await assertApprovalImageValid(pendingProposal);
-  const proposal = await approveProposal(id, adminId);
+  const { proposal, approved } = await approveProposal(id, adminId);
   if (!proposal) {
     await ctx.reply(`Proposal #${id} not found.`);
+    return;
+  }
+  if (!approved) {
+    await ctx.reply(alreadyDecided(proposal));
     return;
   }
   audit(ctx, "proposal_approved", id, { launchpad: proposal.launchpad, devBuySol: proposal.devBuySol ?? config.DEFAULT_DEV_BUY_SOL });
 
   await replyProposalCard(ctx, proposal, "Approved");
+}
+
+/** For an approval that found the idea no longer pending. */
+function alreadyDecided(proposal: Proposal): string {
+  if (proposal.status === "approved") return `Proposal #${proposal.id} is already approved.`;
+  if (proposal.status === "launched") return `Proposal #${proposal.id} has already launched.`;
+  return `Proposal #${proposal.id} was rejected, so it can't be approved. Submit it again with /idea.`;
 }
 
 function parseIdArg(text: string): number | undefined {
@@ -2769,19 +2841,28 @@ function shouldStartWizard(text: string): boolean {
   return parts[0].startsWith("/idea");
 }
 
+function assertLaunchpadOn(launchpad: Launchpad | undefined): void {
+  if (launchpad === "elysium" && !elysiumEnabled()) throw new Error("Elysium launches are off on this bot right now.");
+}
+
 function parseIdeaCommandShortcut(text: string): Partial<CoinIdeaInput> {
   const [, rawLaunchpad, ...rest] = text.trim().split(/\s+/);
   const data: Partial<CoinIdeaInput> = {};
 
-  if (rawLaunchpad === "pumpfun" || rawLaunchpad === "bonk" || rawLaunchpad === "robinhood" || rawLaunchpad === "elysium") {
-    data.launchpad = rawLaunchpad;
-  } else if (rawLaunchpad === "bags") {
-    data.launchpad = rawLaunchpad;
+  const launchpad = rawLaunchpad?.toLowerCase();
+  if (launchpad === "pumpfun" || launchpad === "bonk" || launchpad === "bags" || launchpad === "robinhood" || launchpad === "elysium") {
+    data.launchpad = launchpad;
   }
+  assertLaunchpadOn(data.launchpad);
 
+  // The same checks as the wizard's own name and ticker steps: a draft can't change them later.
   if (rest.length >= 2) {
-    data.symbol = rest.at(-1)?.toUpperCase();
-    data.name = rest.slice(0, -1).join(" ");
+    const symbol = rest.at(-1)!.replace(/^\$/, "").toUpperCase();
+    const name = rest.slice(0, -1).join(" ");
+    if (name.length < 2 || name.length > 32) throw new Error("Name must be 2-32 characters.");
+    if (!/^[A-Z0-9]{2,10}$/.test(symbol)) throw new Error("Ticker must be 2-10 letters or numbers.");
+    data.symbol = symbol;
+    data.name = name;
   }
 
   return data;
@@ -2794,7 +2875,12 @@ async function startWizard(ctx: Context, data: Partial<CoinIdeaInput> = {}): Pro
     return;
   }
 
-  const draft: Draft = { data, step: "launchpad", messageIds: new Set() };
+  const draft: Draft = {
+    data,
+    step: "launchpad",
+    messageIds: new Set(),
+    inGroup: ctx.chat?.type === "group" || ctx.chat?.type === "supergroup"
+  };
   drafts.set(key, draft);
   await advanceWizard(ctx, draft);
 }
@@ -2827,9 +2913,7 @@ async function applyWizardText(ctx: Context, draft: Draft, value: string): Promi
     assertUrl(value, "image link");
     draft.data.image = value;
   } else if (draft.step === "devBuy") {
-    const amount = Number(value);
-    const unit = isEvmLaunchpad(draft.data.launchpad) ? evmNativeSymbol(draft.data.launchpad) : "SOL";
-    if (!Number.isFinite(amount) || amount <= 0) throw new Error(`Send a valid ${unit} amount, like 0.01.`);
+    const amount = parseInitialBuy(value, draft.data.launchpad);
     if (isEvmLaunchpad(draft.data.launchpad)) draft.data.devBuyEth = amount;
     else draft.data.devBuySol = amount;
   } else if (draft.step === "pair") {
@@ -2863,6 +2947,19 @@ async function applyWizardText(ctx: Context, draft: Draft, value: string): Promi
   }
 
   await advanceWizard(ctx, draft);
+}
+
+/** A wizard initial-buy amount. EVM launches may skip the buy with 0; Solana launches need a positive amount. */
+function parseInitialBuy(value: string, launchpad: Launchpad | undefined): number {
+  const amount = Number(value.trim());
+  if (isEvmLaunchpad(launchpad)) {
+    if (value.trim() === "" || !Number.isFinite(amount) || amount < 0 || amount > 50) {
+      throw new Error(`Send a valid ${evmNativeSymbol(launchpad)} amount, like 0.01, or 0 for no initial buy.`);
+    }
+    return amount;
+  }
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 5) throw new Error("Send a valid SOL amount, like 0.01.");
+  return amount;
 }
 
 function assertUrl(value: string, label: string): void {
@@ -2997,7 +3094,7 @@ function wizardQuestion(step: DraftStep, draft?: Draft): {
       "Reply to this message with the Telegram/community link, use this group, tap Skip, or send <code>/skip</code>.",
     twitter: "Reply to this message with the Twitter/X link, tap Skip, or send <code>/skip</code>.",
     image: "Reply with an image URL or upload the image as a reply. Image is required for launch metadata.",
-    devBuy: "Choose the initial buy amount, or tap Custom and send any positive amount.",
+    devBuy: "Choose the initial buy amount, or tap Custom and send your own.",
     pair:
       "What should this coin be paired with? Holders earn their rewards in it.\nTap HYPE or USDC, or tap Other token and reply " +
       "with any token address on Elysium (it needs a HYPE pool on Uniswap v4).",
@@ -3037,7 +3134,7 @@ function wizardQuestion(step: DraftStep, draft?: Draft): {
   const keyboards: Partial<Record<DraftStep, InlineKeyboardButton[][]>> = {
     website: [[skipButton("website")], [{ text: "❌ Cancel", callback_data: "wizard:cancel" }]],
     telegram: [
-      [{ text: "Use this group", callback_data: "wizard:group_tg" }, skipButton("telegram")],
+      [...(draft?.inGroup ? [{ text: "Use this group", callback_data: "wizard:group_tg" }] : []), skipButton("telegram")],
       [{ text: "❌ Cancel", callback_data: "wizard:cancel" }]
     ],
     twitter: [[skipButton("twitter")], [{ text: "❌ Cancel", callback_data: "wizard:cancel" }]],
@@ -3047,11 +3144,13 @@ function wizardQuestion(step: DraftStep, draft?: Draft): {
         ? [
             { text: "0.1 HYPE", callback_data: "wizard:devbuy:0.1" },
             { text: "0.5 HYPE", callback_data: "wizard:devbuy:0.5" },
+            { text: "None", callback_data: "wizard:devbuy:0" },
             { text: "Custom", callback_data: "wizard:devbuy_custom" }
           ]
         : [
             { text: "0.01", callback_data: "wizard:devbuy:0.01" },
             { text: "0.05", callback_data: "wizard:devbuy:0.05" },
+            ...(draft?.data.launchpad === "robinhood" ? [{ text: "None", callback_data: "wizard:devbuy:0" }] : []),
             { text: "Custom", callback_data: "wizard:devbuy_custom" }
           ],
       [{ text: "❌ Cancel", callback_data: "wizard:cancel" }]
@@ -3321,8 +3420,18 @@ function withBalanceError(wallet: WalletView, error: unknown): WalletView {
     balanceSol: undefined,
     balanceEth: undefined,
     balanceHype: undefined,
-    balanceError: error instanceof Error ? error.message : String(error)
+    balanceError: userErrorText(error)
   };
+}
+
+/**
+ * An error as it can be shown in a chat. viem's full message lists the RPC URL (which can carry a provider API key) and
+ * the request body, so use its summary instead.
+ */
+function userErrorText(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const summary = (error as { shortMessage?: string }).shortMessage;
+  return summary ? summary.trim() : error.message;
 }
 
 async function replyLaunchResult(ctx: Context, result: LaunchResult): Promise<void> {
@@ -3633,12 +3742,28 @@ async function runFeeClaim(ctx: Context, scope: FeeClaimScope): Promise<void> {
 function formatError(error: unknown, includeHelp = false): string {
   const message =
     error instanceof ZodError
-      ? error.errors.map((issue) => issue.message).join("\n")
+      ? error.errors.map(zodIssueText).join("\n")
       : error instanceof Error
-        ? error.message
+        ? userErrorText(error)
         : describeUnknownError(error);
 
   return errorMessage(message, includeHelp);
+}
+
+const IDEA_FIELD_LABELS: Record<string, string> = {
+  pumpfunFeeShares: "FeeShares",
+  pumpfunCashback: "Cashback",
+  pairAsset: "Pair",
+  holderRewardBps: "HolderRewards",
+  devBuyEth: "Initial buy"
+};
+
+/** zod's messages don't say which field they're about ("String must contain at least 2 character(s)"). */
+function zodIssueText(issue: ZodError["errors"][number]): string {
+  const field = issue.path[0];
+  if (typeof field !== "string") return issue.message;
+  const label = IDEA_FIELD_LABELS[field] ?? field.charAt(0).toUpperCase() + field.slice(1);
+  return issue.message.toLowerCase().startsWith(label.toLowerCase()) ? issue.message : `${label}: ${issue.message}`;
 }
 
 function describeUnknownError(error: unknown): string {
