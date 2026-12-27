@@ -84,6 +84,7 @@ import {
 } from "./messages.js";
 import { parseIdea, validateIdea } from "./parser.js";
 import { registerDexPaid } from "./dexPaid.js";
+import { WIZARD_BUTTON_BUSY, WIZARD_BUTTON_STALE, wizardButtonFitsStep, type DraftStep } from "./wizardSteps.js";
 import { evmNativeSymbol, isEvmLaunchpad, type CoinIdeaInput, type Launchpad, type LaunchResult, type Proposal } from "./types.js";
 import {
   exportWalletSecretBase58,
@@ -202,26 +203,6 @@ const DM_IDEA_NOTE = "Ideas sent here are reviewed by the bot's operators. For y
 const MAX_PENDING_IDEAS_PER_CREATOR = 5;
 const MAX_OPEN_CUSTOM_CA_ORDERS_PER_CREATOR = 2;
 
-type DraftStep =
-  | "launchpad"
-  | "name"
-  | "symbol"
-  | "description"
-  | "website"
-  | "telegram"
-  | "twitter"
-  | "image"
-  | "devBuy"
-  | "cashback"
-  | "feeShares"
-  | "feeShareWallet"
-  | "feeSharePercent"
-  | "customCa"
-  | "customCaText"
-  | "pair"
-  | "rewards"
-  | "preview";
-
 interface Draft {
   step: DraftStep;
   data: Partial<CoinIdeaInput>;
@@ -233,6 +214,8 @@ interface Draft {
   messageIds: Set<number>;
   /** Started in a group rather than a DM. */
   inGroup?: boolean;
+  /** A button press is being handled; the step only changes partway through, so a second press has to wait. */
+  handlingPress?: boolean;
 }
 
 interface RejectionDraft {
@@ -1515,6 +1498,16 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
     return;
   }
 
+  if (draft.handlingPress) {
+    await ctx.answerCbQuery(WIZARD_BUTTON_BUSY);
+    return;
+  }
+  if (!wizardButtonFitsStep(action, draft.step)) {
+    await ctx.answerCbQuery(WIZARD_BUTTON_STALE);
+    return;
+  }
+
+  draft.handlingPress = true;
   try {
     if (action.startsWith("launchpad:")) {
       const launchpad = action.split(":")[1];
@@ -1694,6 +1687,8 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
     // The branch that failed has usually answered the press already, and Telegram refuses a second answer.
     await safeAnswerCallback(ctx, "Check the message.");
     await ctx.reply(formatError(error), telegramReplyOptions);
+  } finally {
+    draft.handlingPress = false;
   }
 });
 
@@ -3102,20 +3097,24 @@ function assertUrl(value: string, label: string): void {
 
 async function advanceWizard(ctx: Context, draft: Draft, edit = false): Promise<void> {
   const previousPromptMessageId = draft.promptMessageId;
+  const previousStep = draft.step;
   draft.step = nextDraftStep(draft);
 
-  if (draft.step === "preview") {
-    const idea = validateIdea(draft.data);
-    if (!edit) await safeDeleteMessage(ctx, previousPromptMessageId, "previous wizard prompt");
-    draft.promptMessageId = await sendWizardMessage(ctx, wizardPreviewMessage(idea), wizardPreviewKeyboard(), false, edit);
+  try {
+    const question =
+      draft.step === "preview"
+        ? { text: wizardPreviewMessage(validateIdea(draft.data)), keyboard: wizardPreviewKeyboard(), forceReply: false }
+        : wizardQuestion(draft.step, draft);
+    // A question without buttons is sent as a new message, so the answered one goes instead of keeping live buttons.
+    const editInPlace = edit && question.keyboard !== undefined;
+    if (!editInPlace) await safeDeleteMessage(ctx, previousPromptMessageId, "previous wizard prompt");
+    draft.promptMessageId = await sendWizardMessage(ctx, question.text, question.keyboard, question.forceReply, editInPlace);
     if (draft.promptMessageId !== undefined) draft.messageIds.add(draft.promptMessageId);
-    return;
+  } catch (error) {
+    // The next question never arrived, so the last one's buttons have to keep working.
+    draft.step = previousStep;
+    throw error;
   }
-
-  const question = wizardQuestion(draft.step, draft);
-  if (!edit) await safeDeleteMessage(ctx, previousPromptMessageId, "previous wizard prompt");
-  draft.promptMessageId = await sendWizardMessage(ctx, question.text, question.keyboard, question.forceReply, edit);
-  if (draft.promptMessageId !== undefined) draft.messageIds.add(draft.promptMessageId);
 }
 
 function nextDraftStep(draft: Draft): DraftStep {

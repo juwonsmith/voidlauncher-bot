@@ -1123,6 +1123,57 @@ await scenario("the wizard: Pump.fun in a group, every step", async () => {
   await expectAnswer("an old wizard button after submitting says to start again", U.creator, A, "wizard:launchpad:pumpfun", "Start with /idea.", { messageId: w.prompt?.id });
 });
 
+await scenario("the wizard: buttons left on answered questions do nothing", async () => {
+  const STALE = "That question is already answered. Use the bot's latest message, or /cancel to start over.";
+  const w = wizardFor(U.creator, A);
+  const stale = (name, prompt, data) => refusedButton(name, U.creator, A, data, STALE, { messageId: prompt?.id });
+  const goes = async (name, mark, prompt) =>
+    check(name, Boolean(await maybeFind(mark, (c) => c.method === "deleteMessage" && Number(c.payload.message_id) === prompt?.id, 5_000)));
+
+  await wizCommand("/idea", w, "/idea", "Choose Launchpad");
+  const launchpad = w.prompt;
+  let mark = calls.length;
+  await wizPress("Pump.fun", w, "wizard:launchpad:pumpfun", "Selected pumpfun.", "coin name");
+  await goes("...and the launchpad buttons go", mark, launchpad);
+  await stale("an old launchpad button can't change the launchpad", launchpad, "wizard:launchpad:bonk");
+  await wizSay("name", w, "Stale Pump", "ticker");
+  await wizSay("ticker", w, "STALE", "short description");
+  await wizSay("description", w, "A coin for pressing old wizard buttons.", "website link");
+
+  // Two taps at once: the second must not skip the Telegram question too.
+  mark = calls.length;
+  tap(U.creator, A, "wizard:skip:website", { messageId: w.prompt?.id });
+  tap(U.creator, A, "wizard:skip:website", { messageId: w.prompt?.id });
+  await maybeFind(mark, (c) => isOut(c) && textOf(c).includes("Telegram/community link"), 8_000);
+  await sleep(2_000);
+  check("a double tap on Skip skips one question", !calls.slice(mark).some((c) => isOut(c) && textOf(c).includes("Twitter/X link")));
+  await wizPress("Skip Telegram", w, "wizard:skip:telegram", "Skipped.", "Twitter/X link");
+  await stale("an old Skip can't skip a later question", w.prompt, "wizard:skip:website");
+  await wizPress("Skip Twitter", w, "wizard:skip:twitter", "Skipped.", "image");
+  await wizSay("image link", w, IMAGE_URL, "Choose the initial buy amount");
+  const devBuy = w.prompt;
+  const { call: amount } = await wizPress("Custom dev buy", w, "wizard:devbuy_custom", "Send custom amount.", "Send any positive SOL amount", { error: true });
+  await wizSay("0.03", w, "0.03", "Pump.fun cashback", { replyTo: messageIdOf(amount) });
+  await stale("an old dev buy button can't skip cashback", devBuy, "wizard:devbuy:0.05");
+  await wizPress("Cashback Off", w, "wizard:cashback:off", "Cashback disabled.", "creator-fee sharing");
+
+  const fees = w.prompt;
+  mark = calls.length;
+  await wizPress("Custom Split", w, "wizard:fees_custom", "Custom split.", "Send the wallet that should receive");
+  await goes("...and the fee-sharing buttons go", mark, fees);
+  mark = calls.length;
+  for (const button of ["fees:none", "fees:creator", "fees_custom"]) await stale(`the old ${button} button can't skip the wallet`, fees, `wizard:${button}`);
+  await sleep(1_000);
+  check("...and nothing more was asked", !calls.slice(mark).some((c) => inChat(A)(c) && isOut(c)), calls.slice(mark).map(describe).join(" | "));
+  await wizSay("the wallet is still what's being asked for", w, FEE_WALLET, "Choose what percent");
+  await stale("an old fee button can't skip the percent", fees, "wizard:fees:none");
+  await wizPress("20%", w, "wizard:fees_percent:20", "Recipient gets 20%.", "Custom CA (optional)");
+  await wizPress("Normal CA", w, "wizard:customca:none", "Normal CA.", "<b>Preview #0</b>");
+  const preview = textOf(w.prompt?.call);
+  check("...the preview has the answers given, not the old buttons'", preview.includes("Creator 80%") && preview.includes("Dev Buy: <b>0.03 SOL</b>"), preview);
+  await wizPress("Cancel", w, "wizard:cancel", "Cancelled.", "Draft cancelled.");
+});
+
 await scenario("the wizard: Bonk in a DM, shortcut start, custom CA refused then skipped", async () => {
   const w = wizardFor(U.member, U.member);
   await wizCommand("/idea bonk <name> <ticker> starts at the description", w, "/idea bonk Wizard Bonk WBONK", "Reply with a short description");
