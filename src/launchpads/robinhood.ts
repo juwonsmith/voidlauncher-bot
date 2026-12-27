@@ -1,12 +1,14 @@
 // Bags launches on Robinhood Chain: the backup Robinhood launchpad, used when ROBINHOOD_LAUNCHPAD=bags.
-import { formatEther, getAddress, parseEther, parseEventLogs, zeroAddress, type Address, type Log } from "viem";
+import { encodeFunctionData, formatEther, getAddress, parseEther, parseEventLogs, zeroAddress, type Address, type Log } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { config } from "../config.js";
 import type { LaunchResult, Proposal } from "../types.js";
+import { sendEvmLaunch } from "./evmLaunch.js";
 import { uploadMetadataToPinata } from "./metadata.js";
 import {
   ROBINHOOD_EXPLORER_URL,
   robinhoodPublicClient,
+  robinhoodTxUrl,
   robinhoodWalletClient,
   sendRobinhoodPlatformFee
 } from "./robinhoodChain.js";
@@ -130,7 +132,7 @@ export async function launchWithRobinhoodBags(
   console.log(
     `[launch:${proposal.id}] Robinhood ${functionName} value=${formatEther(value)} ETH fee=${formatEther(creationFee)} ETH`
   );
-  const { request } = await publicClient.simulateContract({
+  await publicClient.simulateContract({
     account,
     address: ROBINHOOD_FACTORY,
     abi: bagsFactoryAbi,
@@ -138,9 +140,12 @@ export async function launchWithRobinhoodBags(
     args,
     value
   });
-  const hash = await walletClient.writeContract(request);
-  const receipt = await publicClient.waitForTransactionReceipt({ hash, timeout: 120_000 });
-  if (receipt.status !== "success") throw new Error("Robinhood launch transaction reverted on-chain.");
+  const receipt = await sendEvmLaunch({ publicClient, walletClient, txUrl: robinhoodTxUrl }, "Robinhood", {
+    to: ROBINHOOD_FACTORY,
+    data: encodeFunctionData({ abi: bagsFactoryAbi, functionName, args }),
+    value
+  });
+  const hash = receipt.transactionHash;
 
   // The ETH is already spent at this point, so a missing event (say, after a Bags contract upgrade) must not
   // turn a successful launch into a reported failure; the transaction link still shows the new token.

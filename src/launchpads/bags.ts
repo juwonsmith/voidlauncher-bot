@@ -5,6 +5,7 @@ import bs58 from "bs58";
 import { config } from "../config.js";
 import { validateImageFile } from "../imageValidation.js";
 import type { LaunchResult, Proposal } from "../types.js";
+import { broadcastSolanaLaunch, confirmSolanaLaunch } from "./solanaLaunch.js";
 
 export async function launchWithBags(proposal: Proposal, signerSecretKeyBase58: string): Promise<LaunchResult> {
   if (!config.BAGS_API_KEY) {
@@ -63,7 +64,10 @@ export async function launchWithBags(proposal: Proposal, signerSecretKeyBase58: 
       configKey: new PublicKey(configResult.meteoraConfigKey)
     })
   );
-  const signature = await sendBagsTransaction("Bags launch transaction", connection, launchTransaction, launchWallet);
+  launchTransaction.sign([launchWallet]);
+  const signature = bs58.encode(launchTransaction.signatures[0]);
+  await broadcastSolanaLaunch(connection, launchTransaction.serialize(), proposal.id);
+  await confirmSolanaLaunch(proposal.id, { signature });
 
   return {
     launchpad: proposal.launchpad,

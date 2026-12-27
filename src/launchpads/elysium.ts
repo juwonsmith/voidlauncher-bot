@@ -6,6 +6,7 @@ import {
   createWalletClient,
   defineChain,
   encodeAbiParameters,
+  encodeFunctionData,
   erc20Abi,
   formatEther,
   formatUnits,
@@ -23,7 +24,9 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { config } from "../config.js";
+import { LaunchSentError, LaunchStoppedError } from "../launchErrors.js";
 import type { LaunchResult, Proposal } from "../types.js";
+import { UnconfirmedTransactionError, sendEvmLaunch, sendEvmTransaction, type EvmSender } from "./evmLaunch.js";
 import { uploadMetadataToPinata } from "./metadata.js";
 import { toIpfsUri } from "./pons.js";
 
@@ -380,6 +383,18 @@ export async function elysiumLaunchProblems(proposal: Proposal, walletAddress: s
   return problems;
 }
 
+/** One transaction on the way to a launch. If it may have landed, the launch stops instead of being tried again. */
+async function sendStep(sender: EvmSender, label: string, transaction: { to: Hex; data: Hex; value?: bigint }): Promise<void> {
+  const receipt = await sendEvmTransaction(sender, transaction).catch((error) => {
+    if (!(error instanceof UnconfirmedTransactionError)) throw error;
+    throw new LaunchStoppedError(
+      `The coin was not launched. The ${label} before it was sent but couldn't be confirmed, so check it before launching again: ` +
+        elysiumTxUrl(error.hash)
+    );
+  });
+  if (receipt.status !== "success") throw new Error(`${label} reverted on-chain: ${elysiumTxUrl(receipt.transactionHash)}`);
+}
+
 export async function launchWithElysium(proposal: Proposal, privateKey: Hex, expectedAddress?: string): Promise<LaunchResult> {
   if (proposal.launchpad !== "elysium") throw new Error("Elysium launches only support Elysium proposals.");
   if (!proposal.image) throw new Error("An image is required for Elysium launches.");
@@ -398,93 +413,91 @@ export async function launchWithElysium(proposal: Proposal, privateKey: Hex, exp
   const metadataUri = toIpfsUri(await uploadMetadataToPinata(proposal, "elysium"));
   console.log(`[launch:${proposal.id}] Elysium metadata ready: ${metadataUri}`);
 
-  const confirm = async (label: string, hash: Hex): Promise<Hex> => {
-    const receipt = await client.waitForTransactionReceipt({ hash, timeout: 120_000 });
-    if (receipt.status !== "success") throw new Error(`${label} reverted on-chain: ${elysiumTxUrl(hash)}`);
-    return hash;
-  };
-
+  const sender: EvmSender = { publicClient: client, walletClient: wallet, txUrl: elysiumTxUrl };
   const devBuyWei = parseEther(String(plan.devBuyHype));
   const quote = plan.quote.address;
-  let quoteIn = 0n;
-  let value = 0n;
+  // Set once the bot has swapped HYPE for the paired asset. From then on a new attempt would swap, and spend, again.
+  let swappedHype = 0n;
 
-  // Non-HYPE pairs: buy the paired asset with HYPE first, so the dev buy happens inside createLaunch at the start
-  // price (a router buy right after launch would pay the sniper tax).
-  if (quote !== NATIVE_HYPE && (devBuyWei > 0n || plan.needsRegistration)) {
-    const spend = devBuyWei > 0n ? devBuyWei : parseEther(PROBE_BUY_HYPE);
-    const before = await client.readContract({ address: quote, abi: erc20Abi, functionName: "balanceOf", args: [account.address] });
-    const { result: quoted } = await client.simulateContract({
-      account,
-      address: elysiumRouter(),
-      abi: routerAbi,
-      functionName: "quoteExactIn",
-      args: [NATIVE_HYPE, plan.route, spend]
+  const prepareAndLaunch = async () => {
+    let quoteIn = 0n;
+    let value = 0n;
+
+    // Non-HYPE pairs: buy the paired asset with HYPE first, so the dev buy happens inside createLaunch at the start
+    // price (a router buy right after launch would pay the sniper tax).
+    if (quote !== NATIVE_HYPE && (devBuyWei > 0n || plan.needsRegistration)) {
+      const spend = devBuyWei > 0n ? devBuyWei : parseEther(PROBE_BUY_HYPE);
+      const before = await client.readContract({ address: quote, abi: erc20Abi, functionName: "balanceOf", args: [account.address] });
+      const { result: quoted } = await client.simulateContract({
+        account,
+        address: elysiumRouter(),
+        abi: routerAbi,
+        functionName: "quoteExactIn",
+        args: [NATIVE_HYPE, plan.route, spend]
+      });
+      const minOut = (quoted * BigInt(Math.round((100 - config.DEFAULT_SLIPPAGE_PERCENT) * 100))) / 10_000n;
+      await sendStep(sender, `HYPE -> ${plan.quote.symbol} swap`, {
+        to: elysiumRouter(),
+        data: encodeFunctionData({
+          abi: routerAbi,
+          functionName: "swapExactIn",
+          args: [NATIVE_HYPE, plan.route, spend, minOut, account.address, BigInt(Math.floor(Date.now() / 1000) + 600)]
+        }),
+        value: spend
+      });
+      swappedHype = spend;
+      const after = await client.readContract({ address: quote, abi: erc20Abi, functionName: "balanceOf", args: [account.address] });
+      quoteIn = devBuyWei > 0n ? after - before : 0n;
+    } else if (quote === NATIVE_HYPE) {
+      quoteIn = devBuyWei;
+      value = devBuyWei;
+    }
+
+    if (plan.needsRegistration) {
+      const registry = await client.readContract({ address: elysiumFactory(), abi: factoryAbi, functionName: "registry" });
+      await sendStep(sender, "paired-asset approval", {
+        to: quote,
+        data: encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [registry, 1n] })
+      });
+      await sendStep(sender, "paired-asset registration", {
+        to: registry,
+        data: encodeFunctionData({ abi: registryAbi, functionName: "registerQuote", args: [quote, 1n] })
+      });
+    }
+    if (quote !== NATIVE_HYPE && quoteIn > 0n) {
+      await sendStep(sender, "dev buy approval", {
+        to: quote,
+        data: encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [elysiumFactory(), quoteIn] })
+      });
+    }
+
+    const params = {
+      name: proposal.name,
+      symbol: proposal.symbol,
+      metadataURI: metadataUri,
+      quote,
+      startTick: plan.startTick,
+      creatorFeeBps: plan.creatorFeeBps,
+      holderRewardBps: plan.holderRewardBps,
+      devBuyQuoteIn: quoteIn,
+      // The pool is created and bought in the same transaction, so nobody can move the price first.
+      devBuyMinOut: 0n
+    };
+    await client.simulateContract({ account, address: elysiumFactory(), abi: factoryAbi, functionName: "createLaunch", args: [params], value });
+    return sendEvmLaunch(sender, "Elysium", {
+      to: elysiumFactory(),
+      data: encodeFunctionData({ abi: factoryAbi, functionName: "createLaunch", args: [params] }),
+      value
     });
-    const minOut = (quoted * BigInt(Math.round((100 - config.DEFAULT_SLIPPAGE_PERCENT) * 100))) / 10_000n;
-    await confirm(`HYPE -> ${plan.quote.symbol} swap`, await wallet.writeContract({
-      account,
-      chain: elysiumChain,
-      address: elysiumRouter(),
-      abi: routerAbi,
-      functionName: "swapExactIn",
-      args: [NATIVE_HYPE, plan.route, spend, minOut, account.address, BigInt(Math.floor(Date.now() / 1000) + 600)],
-      value: spend
-    }));
-    const after = await client.readContract({ address: quote, abi: erc20Abi, functionName: "balanceOf", args: [account.address] });
-    quoteIn = devBuyWei > 0n ? after - before : 0n;
-  } else if (quote === NATIVE_HYPE) {
-    quoteIn = devBuyWei;
-    value = devBuyWei;
-  }
-
-  if (plan.needsRegistration) {
-    const registry = await client.readContract({ address: elysiumFactory(), abi: factoryAbi, functionName: "registry" });
-    await confirm("paired-asset approval", await wallet.writeContract({ account, chain: elysiumChain, address: quote, abi: erc20Abi, functionName: "approve", args: [registry, 1n] }));
-    await confirm("paired-asset registration", await wallet.writeContract({
-      account,
-      chain: elysiumChain,
-      address: registry,
-      abi: registryAbi,
-      functionName: "registerQuote",
-      args: [quote, 1n]
-    }));
-  }
-  if (quote !== NATIVE_HYPE && quoteIn > 0n) {
-    await confirm("dev buy approval", await wallet.writeContract({
-      account,
-      chain: elysiumChain,
-      address: quote,
-      abi: erc20Abi,
-      functionName: "approve",
-      args: [elysiumFactory(), quoteIn]
-    }));
-  }
-
-  const params = {
-    name: proposal.name,
-    symbol: proposal.symbol,
-    metadataURI: metadataUri,
-    quote,
-    startTick: plan.startTick,
-    creatorFeeBps: plan.creatorFeeBps,
-    holderRewardBps: plan.holderRewardBps,
-    devBuyQuoteIn: quoteIn,
-    // The pool is created and bought in the same transaction, so nobody can move the price first.
-    devBuyMinOut: 0n
   };
-  await client.simulateContract({ account, address: elysiumFactory(), abi: factoryAbi, functionName: "createLaunch", args: [params], value });
-  const hash = await wallet.writeContract({
-    account,
-    chain: elysiumChain,
-    address: elysiumFactory(),
-    abi: factoryAbi,
-    functionName: "createLaunch",
-    args: [params],
-    value
+  const receipt = await prepareAndLaunch().catch((error) => {
+    if (swappedHype === 0n || error instanceof LaunchSentError) throw error;
+    throw new LaunchStoppedError(
+      `The launch stopped after the bot swapped ${formatEther(swappedHype)} HYPE for ${plan.quote.symbol}: ${errorText(error)} ` +
+        `The ${plan.quote.symbol} is in the launch wallet (${account.address}). Launching again swaps HYPE again.`
+    );
   });
-  const receipt = await client.waitForTransactionReceipt({ hash, timeout: 120_000 });
-  if (receipt.status !== "success") throw new Error(`Elysium launch reverted on-chain: ${elysiumTxUrl(hash)}`);
+  const hash = receipt.transactionHash;
 
   // The HYPE is already spent, so a missing event must not turn a successful launch into a reported failure.
   const [created] = parseEventLogs({ abi: factoryAbi, logs: receipt.logs, eventName: "LaunchCreated" });

@@ -75,6 +75,7 @@ import {
   copyButton,
   launchKeyboard,
   launchMessage,
+  launchUnconfirmedMessage,
   proposalKeyboard,
   proposalMessage,
   telegramReplyOptions,
@@ -104,6 +105,7 @@ import {
   type WalletView
 } from "./wallets.js";
 import { logError, logInfo } from "./logger.js";
+import { LaunchSentError, isRetryableLaunchJobError, isTransientNetworkError } from "./launchErrors.js";
 import { createLaunchJobWorker } from "./launchJobWorker.js";
 import {
   ADMIN_ONLY,
@@ -1025,7 +1027,6 @@ bot.command("launchcheck", async (ctx) => {
     `Image dimensions: <b>${config.MIN_IMAGE_DIMENSION}-${config.MAX_IMAGE_DIMENSION}px</b>`,
     `Square image required: <b>${config.REQUIRE_SQUARE_IMAGE ? "yes" : "no"}</b>`,
     operatorLine(`Launch attempts: <b>${config.LAUNCH_MAX_ATTEMPTS}</b>`),
-    operatorLine(`Require confirmation: <b>${config.REQUIRE_LAUNCH_CONFIRMATION ? "yes" : "no"}</b>`),
     operatorLine(`Confirmation wait: <b>${config.LAUNCH_CONFIRM_ATTEMPTS} x ${config.LAUNCH_CONFIRM_DELAY_MS}ms</b>`),
     operatorLine(`Pump.fun mint suffix: <b>${config.PUMP_MINT_SUFFIX || "none"}</b>`),
     operatorLine(`Bonk mint suffix: <b>${config.BONK_MINT_SUFFIX || "none"}</b>`),
@@ -2235,11 +2236,13 @@ async function executeLaunchJob(job: {
     await bot.telegram
       .sendMessage(
         job.chatId,
-        formatError(
-          retryable
-            ? `Launch job #${job.id} failed and will retry if attempts remain:\n${message}`
-            : `Launch job #${job.id} failed and will not retry automatically:\n${message}`
-        ),
+        error instanceof LaunchSentError
+          ? launchUnconfirmedMessage(job.proposalId, error)
+          : formatError(
+              retryable
+                ? `Launch job #${job.id} failed and will retry if attempts remain:\n${message}`
+                : `Launch job #${job.id} failed and will not retry automatically:\n${message}`
+            ),
         telegramReplyOptions
       )
       .catch((sendError) => logError("launch_failure_message_failed", sendError, { jobId: job.id }));
@@ -2360,15 +2363,6 @@ async function runQueuedLaunch(
     (await exportWalletSecretBase58("user", String(actorId))).secretKey,
     wallet.address
   );
-}
-
-function isRetryableLaunchJobError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  if (/submitted|signature|solscan|not confirmed|confirmed later|on-chain|already landed/i.test(message)) return false;
-  if (/insufficient|needs more SOL|daily launch limit|MAX_DEV_BUY|missing|invalid|rejected|not found|expected approved/i.test(message)) {
-    return false;
-  }
-  return isTransientNetworkError(error) || /fetch failed|timeout|ECONNRESET|429|500|502|503|504/i.test(message);
 }
 
 async function assertGroupLaunchReady(proposal: Proposal, groupId: string, walletAddress: string): Promise<void> {
@@ -2854,11 +2848,6 @@ function feeSettingsMessage(proposal: Proposal, withButtons = false): string {
       : `Change them with <code>/cashback ${proposal.id} on|off</code>, <code>/setfees ${proposal.id}</code> or the Fees button on the idea's card.`,
     "Fee sharing can lock Pump.fun reward distribution once configured."
   ].join("\n");
-}
-
-function isTransientNetworkError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return /timeout|timed out|aborted|ECONNRESET|ENOTFOUND|fetch failed|Connect Timeout/i.test(message);
 }
 
 async function withLaunchLock(ctx: Context, key: string, run: () => Promise<void>): Promise<void> {

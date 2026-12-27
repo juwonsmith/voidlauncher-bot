@@ -16,10 +16,12 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { config } from "../config.js";
 import type { LaunchResult, Proposal } from "../types.js";
+import { sendEvmLaunch } from "./evmLaunch.js";
 import { uploadImageToPinata } from "./metadata.js";
 import {
   ROBINHOOD_EXPLORER_URL,
   robinhoodPublicClient,
+  robinhoodTxUrl,
   robinhoodWalletClient,
   sendRobinhoodPlatformFee
 } from "./robinhoodChain.js";
@@ -154,9 +156,8 @@ export async function launchWithPons(
   console.log(
     `[launch:${proposal.id}] Pons launch fee=${formatEther(launchFee)} ETH buy=${formatEther(quoteIn)} ETH minTokensOut=${minTokensOut}`
   );
-  const hash = await walletClient.sendTransaction(transaction);
-  const receipt = await publicClient.waitForTransactionReceipt({ hash, timeout: 120_000 });
-  if (receipt.status !== "success") throw new Error("Pons launch transaction reverted on-chain.");
+  const receipt = await sendEvmLaunch({ publicClient, walletClient, txUrl: robinhoodTxUrl }, "Pons", transaction);
+  const hash = receipt.transactionHash;
 
   // The ETH is already spent, so a missing event must not turn a successful launch into a reported failure.
   const launched = findPonsLaunch(receipt.logs);

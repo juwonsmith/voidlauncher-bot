@@ -24,9 +24,11 @@ import {
   releaseVanityMint,
   reserveCustomCaOrder
 } from "../db.js";
+import { LaunchSentError, LaunchStoppedError } from "../launchErrors.js";
 import { imageValidationSummary, validateImageFile } from "../imageValidation.js";
 import type { LaunchResult, Proposal } from "../types.js";
 import { decryptMintSecret, getSolBalance } from "../wallets.js";
+import { accountExists, broadcastSolanaLaunch, confirmSolanaLaunch, getSignatureStatus } from "./solanaLaunch.js";
 
 type PumpSdkPackage = {
   getBuyTokenAmountFromSolAmount: (args: {
@@ -76,9 +78,7 @@ export interface PlatformFeeResult {
   error?: string;
 }
 
-class UnknownConfirmationError extends Error {}
-class NonRetryableLaunchError extends Error {}
-class UnlandedLaunchError extends Error {}
+class NonRetryableLaunchError extends LaunchStoppedError {}
 
 // The SDK's ESM build is plain .js in a package without "type": "module", which Node only loads from 20.19/22.7 on
 // (Render runs 20.18). Its CommonJS build loads on any version and shares @solana/web3.js with the bot, since that
@@ -124,20 +124,19 @@ export async function launchWithPumpPortalApiKey(proposal: Proposal, pumpPortalA
 
     console.log(`[launch:${proposal.id}] metadata ready: ${metadataUri}`);
     const signature = await sendCreateWithRetries(proposal, mintKeypair, metadataUri, pumpPortalApiKey);
-    await markMintUsed(mintKeypair);
+    await settleMint(mintKeypair);
 
     return {
       launchpad: proposal.launchpad,
       dryRun: false,
       mint: mintKeypair.address,
       signature,
-      explorerUrl: `https://solscan.io/tx/${signature}`,
+      explorerUrl: solscanUrl(signature, mintKeypair.address),
       metadataUri,
       message: `Launched ${proposal.name} ($${proposal.symbol}).`
     };
   } catch (error) {
-    if (error instanceof UnknownConfirmationError) await markMintUsed(mintKeypair);
-    else await releaseMint(mintKeypair);
+    await settleMint(mintKeypair, error);
     throw error;
   }
 }
@@ -184,7 +183,7 @@ export async function launchWithPumpFunSdk(
       signerKeypair.publicKey.toBase58(),
       customCaFeeSol(proposal)
     ).catch((error): PlatformFeeResult => ({ error: errorMessage(error) }));
-    await markMintUsed(mintKeypair);
+    await settleMint(mintKeypair);
 
     return {
       launchpad: proposal.launchpad,
@@ -202,8 +201,7 @@ export async function launchWithPumpFunSdk(
       message: `Launched ${proposal.name} ($${proposal.symbol}).`
     };
   } catch (error) {
-    if (error instanceof UnknownConfirmationError) await markMintUsed(mintKeypair);
-    else await releaseMint(mintKeypair);
+    await settleMint(mintKeypair, error);
     throw error;
   }
 }
@@ -217,33 +215,25 @@ async function launchBonkWithFreshMints(proposal: Proposal, pumpPortalApiKey: st
 
   for (let attempt = 1; attempt <= config.LAUNCH_MAX_ATTEMPTS; attempt += 1) {
     const mintKeypair = await getMintKeypair(proposal);
-    let submitted = false;
 
     try {
       console.log(`[launch:${proposal.id}] sending Bonk create request (${attempt}/${config.LAUNCH_MAX_ATTEMPTS})`);
-      const signature = await sendCreateRequest(proposal, mintKeypair, metadataUri, pumpPortalApiKey);
-      submitted = true;
-      console.log(`[launch:${proposal.id}] launch signature: ${signature}`);
-      await waitForBonkLanding(signature, proposal.id, mintKeypair.address);
-      await markMintUsed(mintKeypair);
+      const signature = await createAndConfirm(proposal, mintKeypair, metadataUri, pumpPortalApiKey);
+      await settleMint(mintKeypair);
 
       return {
         launchpad: proposal.launchpad,
         dryRun: false,
         mint: mintKeypair.address,
         signature,
-        explorerUrl: `https://solscan.io/tx/${signature}`,
+        explorerUrl: solscanUrl(signature, mintKeypair.address),
         metadataUri,
         message: `Launched ${proposal.name} ($${proposal.symbol}).`
       };
     } catch (error) {
-      if (submitted || error instanceof UnlandedLaunchError || error instanceof UnknownConfirmationError) {
-        await markMintUsed(mintKeypair);
-      } else {
-        await releaseMint(mintKeypair);
-      }
-
-      if (error instanceof NonRetryableLaunchError) throw error;
+      await settleMint(mintKeypair, error);
+      // Only a create that PumpPortal refused gets here again with a fresh mint. One that went out never does.
+      if (error instanceof LaunchStoppedError) throw error;
       lastError = error;
       console.warn(
         `[launch:${proposal.id}] Bonk launch attempt ${attempt}/${config.LAUNCH_MAX_ATTEMPTS} failed with mint ${
@@ -291,7 +281,7 @@ export async function launchWithPumpPortalLocal(
       signerKeypair.publicKey.toBase58(),
       customCaFeeSol(proposal)
     ).catch((error): PlatformFeeResult => ({ error: errorMessage(error) }));
-    await markMintUsed(mintKeypair);
+    await settleMint(mintKeypair);
 
     return {
       launchpad: proposal.launchpad,
@@ -306,8 +296,7 @@ export async function launchWithPumpPortalLocal(
       message: `Launched ${proposal.name} ($${proposal.symbol}).`
     };
   } catch (error) {
-    if (error instanceof UnknownConfirmationError) await markMintUsed(mintKeypair);
-    else await releaseMint(mintKeypair);
+    await settleMint(mintKeypair, error);
     throw error;
   }
 }
@@ -422,10 +411,10 @@ async function sendLocalCreateWithRetries(
       console.log(`[launch:${proposal.id}] requesting local transaction (${attempt}/${config.LAUNCH_MAX_ATTEMPTS})`);
       const signature = await sendLocalCreateRequest(proposal, signerKeypair, mintSigner, mintKeypair, metadataUri);
       console.log(`[launch:${proposal.id}] local launch signature: ${signature}`);
-      await waitForSubmittedOrConfirmedSignature(signature, proposal, mintKeypair.address);
+      await confirmSolanaLaunch(proposal.id, { signature, mint: mintKeypair.address });
       return signature;
     } catch (error) {
-      if (error instanceof UnknownConfirmationError || error instanceof NonRetryableLaunchError) throw error;
+      if (error instanceof LaunchStoppedError) throw error;
       lastError = error;
       console.warn(
         `[launch:${proposal.id}] local launch attempt ${attempt}/${config.LAUNCH_MAX_ATTEMPTS} failed: ${errorMessage(
@@ -453,10 +442,10 @@ async function sendPumpFunSdkCreateWithRetries(
       console.log(`[launch:${proposal.id}] sending Pump.fun SDK create (${attempt}/${config.LAUNCH_MAX_ATTEMPTS})`);
       const signature = await sendPumpFunSdkCreateRequest(proposal, signerKeypair, mintSigner, mintKeypair, metadataUri);
       console.log(`[launch:${proposal.id}] Pump.fun SDK launch signature: ${signature}`);
-      await waitForSubmittedOrConfirmedSignature(signature, proposal, mintKeypair.address);
+      await confirmSolanaLaunch(proposal.id, { signature, mint: mintKeypair.address });
       return signature;
     } catch (error) {
-      if (error instanceof UnknownConfirmationError || error instanceof NonRetryableLaunchError) throw error;
+      if (error instanceof LaunchStoppedError) throw error;
       lastError = error;
       console.warn(
         `[launch:${proposal.id}] Pump.fun SDK attempt ${attempt}/${config.LAUNCH_MAX_ATTEMPTS} failed: ${errorMessage(
@@ -523,7 +512,7 @@ async function sendPumpFunSdkCreateRequest(
         amount: tokenAmount
       });
 
-  const { transaction, latestBlockhash, priorityFee } = await preparePumpFunCreateTransaction(
+  const { transaction, priorityFee } = await preparePumpFunCreateTransaction(
     connection,
     createInstructions as Parameters<Transaction["add"]>,
     signerKeypair,
@@ -536,26 +525,8 @@ async function sendPumpFunSdkCreateRequest(
       : `[launch:${proposal.id}] no room for a priority fee in this create transaction; sending without one`
   );
 
-  const signature = await connection.sendRawTransaction(transaction.serialize(), {
-    maxRetries: 3,
-    skipPreflight: false
-  });
-
-  const confirmation = await connection.confirmTransaction(
-    {
-      signature,
-      blockhash: latestBlockhash.blockhash,
-      lastValidBlockHeight: latestBlockhash.lastValidBlockHeight
-    },
-    "confirmed"
-  );
-  if (confirmation.value.err) {
-    throw new Error(
-      `Pump.fun SDK transaction failed on-chain: ${JSON.stringify(confirmation.value.err)}. ` +
-        `Solscan: https://solscan.io/tx/${signature}`
-    );
-  }
-
+  const signature = bs58.encode(transaction.signature!);
+  await broadcastSolanaLaunch(connection, transaction.serialize(), proposal.id);
   return signature;
 }
 
@@ -784,7 +755,8 @@ async function sendLocalCreateRequest(
   transaction.sign([mintSigner, signerKeypair]);
 
   const connection = new Connection(config.SOLANA_RPC_URL, "confirmed");
-  return connection.sendTransaction(transaction, { maxRetries: 3 });
+  await broadcastSolanaLaunch(connection, transaction.serialize(), proposal.id);
+  return bs58.encode(transaction.signatures[0]);
 }
 
 async function sendCreateWithRetries(
@@ -792,18 +764,15 @@ async function sendCreateWithRetries(
   mintKeypair: MintKeypair,
   metadataUri: string,
   pumpPortalApiKey: string
-): Promise<string> {
+): Promise<string | undefined> {
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= config.LAUNCH_MAX_ATTEMPTS; attempt += 1) {
     try {
       console.log(`[launch:${proposal.id}] sending create request (${attempt}/${config.LAUNCH_MAX_ATTEMPTS})`);
-      const signature = await sendCreateRequest(proposal, mintKeypair, metadataUri, pumpPortalApiKey);
-      console.log(`[launch:${proposal.id}] launch signature: ${signature}`);
-      await waitForSubmittedOrConfirmedSignature(signature, proposal, mintKeypair.address);
-      return signature;
+      return await createAndConfirm(proposal, mintKeypair, metadataUri, pumpPortalApiKey);
     } catch (error) {
-      if (error instanceof UnknownConfirmationError || error instanceof NonRetryableLaunchError) throw error;
+      if (error instanceof LaunchStoppedError) throw error;
 
       lastError = error;
       console.warn(
@@ -819,12 +788,28 @@ async function sendCreateWithRetries(
   throw new Error(`Launch failed after ${config.LAUNCH_MAX_ATTEMPTS} attempts: ${errorMessage(lastError)}`);
 }
 
+/**
+ * One launch through PumpPortal, which signs and sends it. Any error other than LaunchStoppedError means PumpPortal
+ * refused it, so nothing went out. The signature is missing when only the coin itself shows that it landed.
+ */
+async function createAndConfirm(
+  proposal: Proposal,
+  mintKeypair: MintKeypair,
+  metadataUri: string,
+  pumpPortalApiKey: string
+): Promise<string | undefined> {
+  const sent = await sendCreateRequest(proposal, mintKeypair, metadataUri, pumpPortalApiKey);
+  console.log(`[launch:${proposal.id}] launch signature: ${sent.signature ?? `unknown (${sent.detail})`}`);
+  await confirmSolanaLaunch(proposal.id, { ...sent, mint: mintKeypair.address });
+  return sent.signature;
+}
+
 async function sendCreateRequest(
   proposal: Proposal,
   mintKeypair: MintKeypair,
   metadataUri: string,
   pumpPortalApiKey: string
-): Promise<string> {
+): Promise<{ signature?: string; detail?: string }> {
   const payload = {
     action: "create",
     tokenMetadata: {
@@ -854,207 +839,51 @@ async function sendCreateRequest(
     })}`
   );
 
-  const response = await retryFetch("PumpPortal create request", () =>
-    fetch(`https://pumpportal.fun/api/trade?api-key=${encodeURIComponent(pumpPortalApiKey)}`, {
+  // Not retried here: when the answer gets lost, PumpPortal may already have launched the coin.
+  let response: Response;
+  let responseText: string;
+  try {
+    response = await fetch(`https://pumpportal.fun/api/trade?api-key=${encodeURIComponent(pumpPortalApiKey)}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
-    })
-  );
+    });
+    responseText = await response.text();
+  } catch (error) {
+    return { detail: `no answer from PumpPortal: ${errorMessage(error)}` };
+  }
 
-  const responseText = await response.text();
   const body = parsePumpPortalResponse(responseText);
-  if (!response.ok || !body.signature) {
-    const detail = body.error ?? responseText;
-    if (detail.includes("sufficient quoteMint tokens")) {
-      throw new NonRetryableLaunchError(
-        "PumpPortal says the launch wallet does not have enough quoteMint tokens. " +
-          "For SOL-funded Bonk launches, quoteMint must be omitted from the create request."
-      );
-    }
-    throw new Error(
-      detail ||
-        `PumpPortal launch failed: ${response.status} ${response.statusText}${
-          responseText ? ` - ${responseText.slice(0, 500)}` : ""
-        }`
+  if (body.signature) return { signature: body.signature };
+
+  const detail = body.error ?? "";
+  if (detail.includes("sufficient quoteMint tokens")) {
+    throw new NonRetryableLaunchError(
+      "PumpPortal says the launch wallet does not have enough quoteMint tokens. " +
+        "For SOL-funded Bonk launches, quoteMint must be omitted from the create request."
     );
   }
-
-  return body.signature;
+  const summary = `PumpPortal answered ${response.status} ${response.statusText}`.trim() + (detail ? `: ${detail.slice(0, 500)}` : "");
+  // A 4xx, or an error about the request itself, is a refusal. A server error or an answer that says neither isn't.
+  const refused =
+    (response.status >= 400 && response.status < 500 && response.status !== 408) || /insufficient|not enough|invalid|simulation failed|custom program error/i.test(detail);
+  if (refused) throw new Error(detail || summary);
+  return { detail: summary };
 }
 
-async function waitForSubmittedOrConfirmedSignature(
-  signature: string,
-  proposal: Proposal,
-  mintAddress?: string
-): Promise<void> {
-  if (proposal.launchpad === "bonk") {
-    await waitForBonkLanding(signature, proposal.id, mintAddress);
-    return;
-  }
-
-  if (!config.REQUIRE_LAUNCH_CONFIRMATION) {
-    const status = await getSignatureStatus(signature).catch(() => null);
-    if (status?.err) {
-      throw new Error(
-        `Launch transaction failed on-chain: ${JSON.stringify(status.err)}. ` +
-          `Solscan: https://solscan.io/tx/${signature}`
-      );
-    }
-    if (status?.confirmationStatus === "confirmed" || status?.confirmationStatus === "finalized") {
-      console.log(`[launch:${proposal.id}] transaction ${status.confirmationStatus}`);
-    } else if (mintAddress && (await accountExists(mintAddress).catch(() => false))) {
-      console.log(`[launch:${proposal.id}] mint account exists while signature is not indexed yet`);
-    } else {
-      await waitForSuccessfulSignature(signature, proposal.id, mintAddress);
-    }
-    return;
-  }
-
-  await waitForSuccessfulSignature(signature, proposal.id, mintAddress);
-}
-
-async function waitForBonkLanding(signature: string, proposalId: number, mintAddress?: string): Promise<void> {
-  const attempts = Math.min(config.LAUNCH_CONFIRM_ATTEMPTS, 20);
-
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    const status = await getSignatureStatus(signature).catch(() => null);
-    if (status?.err) {
-      throw new Error(
-        `Bonk launch transaction failed on-chain: ${JSON.stringify(status.err)}. ` +
-          `Solscan: https://solscan.io/tx/${signature}`
-      );
-    }
-
-    if (status?.confirmationStatus === "confirmed" || status?.confirmationStatus === "finalized") {
-      console.log(`[launch:${proposalId}] Bonk transaction ${status.confirmationStatus}`);
-      return;
-    }
-
-    if (mintAddress && (await accountExists(mintAddress).catch(() => false))) {
-      console.log(`[launch:${proposalId}] Bonk CA exists while signature is not indexed yet`);
-      return;
-    }
-
-    console.log(`[launch:${proposalId}] waiting for Bonk landing (${attempt}/${attempts})`);
-    await delay(config.LAUNCH_CONFIRM_DELAY_MS);
-  }
-
-  throw new UnlandedLaunchError(
-    `Bonk launch signature was not found and the CA does not exist after ${Math.round(
-      (attempts * config.LAUNCH_CONFIRM_DELAY_MS) / 1000
-    )}s. Retrying instead of marking it launched. ` +
-      `CA: ${mintAddress ?? "unknown"}. Solscan: https://solscan.io/tx/${signature}`
-  );
-}
-
-async function waitForSuccessfulSignature(signature: string, proposalId: number, mintAddress?: string): Promise<void> {
-  for (let attempt = 1; attempt <= config.LAUNCH_CONFIRM_ATTEMPTS; attempt += 1) {
-    const status = await getSignatureStatus(signature);
-    if (status?.err) {
-      const logs = await getTransactionLogs(signature);
-      const insufficientLamportsLog = logs.find((log) => log.includes("insufficient lamports"));
-      if (insufficientLamportsLog) {
-        throw new NonRetryableLaunchError(
-          `${insufficientLamportsLog}. Fund your PumpPortal/API wallet or lower the dev buy. ` +
-            `Solscan: https://solscan.io/tx/${signature}`
-        );
-      }
-
-      throw new Error(
-        `Launch transaction failed on-chain: ${JSON.stringify(status.err)}. ` +
-          `Solscan: https://solscan.io/tx/${signature}`
-      );
-    }
-
-    if (status?.confirmationStatus === "confirmed" || status?.confirmationStatus === "finalized") {
-      console.log(`[launch:${proposalId}] transaction ${status.confirmationStatus}`);
-      return;
-    }
-
-    if (mintAddress && attempt % 5 === 0 && (await accountExists(mintAddress))) {
-      console.log(`[launch:${proposalId}] mint account exists while signature is not indexed yet`);
-      return;
-    }
-
-    console.log(`[launch:${proposalId}] waiting for confirmation (${attempt}/${config.LAUNCH_CONFIRM_ATTEMPTS})`);
-    await delay(config.LAUNCH_CONFIRM_DELAY_MS);
-  }
-
-  throw new UnknownConfirmationError(
-    `Launch transaction was submitted, but your RPC did not find/confirm it after ${Math.round(
-      (config.LAUNCH_CONFIRM_ATTEMPTS * config.LAUNCH_CONFIRM_DELAY_MS) / 1000
-    )}s. It may still land later, or it may have been dropped by the network/PumpPortal broadcast. ` +
-      `CA: ${mintAddress ?? "unknown"}. Do not press launch again until you check Solscan: https://solscan.io/tx/${signature}`
-  );
-}
-
-async function accountExists(address: string): Promise<boolean> {
-  const response = await retryFetch("Solana account info request", () =>
-    fetch(config.SOLANA_RPC_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "getAccountInfo",
-        params: [address, { encoding: "base64" }]
-      })
-    })
-  );
-
-  const body = (await response.json().catch(() => ({}))) as { result?: { value?: unknown } };
-  return Boolean(body.result?.value);
-}
-
-async function getTransactionLogs(signature: string): Promise<string[]> {
-  const response = await retryFetch("Solana transaction log request", () =>
-    fetch(config.SOLANA_RPC_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "getTransaction",
-        params: [signature, { encoding: "json", maxSupportedTransactionVersion: 0, commitment: "confirmed" }]
-      })
-    })
-  );
-
-  const body = (await response.json().catch(() => ({}))) as {
-    result?: { meta?: { logMessages?: string[] } };
-  };
-
-  return body.result?.meta?.logMessages ?? [];
-}
-
-async function getSignatureStatus(signature: string): Promise<{
-  confirmationStatus?: "processed" | "confirmed" | "finalized";
-  err?: unknown;
-} | null> {
-  const response = await retryFetch("Solana signature status request", () =>
-    fetch(config.SOLANA_RPC_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "getSignatureStatuses",
-        params: [[signature], { searchTransactionHistory: true }]
-      })
-    })
-  );
-
-  const body = (await response.json().catch(() => ({}))) as {
-    result?: { value?: Array<{ confirmationStatus?: "processed" | "confirmed" | "finalized"; err?: unknown } | null> };
-  };
-
-  return body.result?.value?.[0] ?? null;
+function solscanUrl(signature: string | undefined, mint: string): string {
+  return signature ? `https://solscan.io/tx/${signature}` : `https://solscan.io/token/${mint}`;
 }
 
 function parsePumpPortalResponse(text: string): PumpPortalResponse {
   try {
-    return JSON.parse(text) as PumpPortalResponse;
+    // Read defensively: a reply of an unexpected shape must not look like a refusal, which would launch again.
+    const body = JSON.parse(text) as Record<string, unknown> | null;
+    const errors = [body?.error, body?.errors].flat().filter(Boolean);
+    return {
+      signature: typeof body?.signature === "string" ? body.signature : undefined,
+      error: errors.map((error) => (typeof error === "string" ? error : JSON.stringify(error))).join("; ")
+    };
   } catch {
     return text ? { error: text } : {};
   }
@@ -1188,6 +1017,19 @@ async function reserveCustomMint(proposal: Proposal): Promise<MintKeypair> {
   }
 
   return { secretKeyBase58, address: order.address, source: "custom", customProposalId: proposal.id };
+}
+
+/**
+ * Marks a mint used once its coin launched or may have, and frees it otherwise. A database error here is only logged: it
+ * must not turn a finished launch into a failed one, or hide the error that says the launch may have landed.
+ */
+async function settleMint(mint: MintKeypair, error?: unknown): Promise<void> {
+  try {
+    if (error === undefined || error instanceof LaunchSentError) await markMintUsed(mint);
+    else await releaseMint(mint);
+  } catch (dbError) {
+    console.error(`[launch] could not update mint ${mint.address}: ${errorMessage(dbError)}`);
+  }
 }
 
 async function markMintUsed(mint: MintKeypair): Promise<void> {

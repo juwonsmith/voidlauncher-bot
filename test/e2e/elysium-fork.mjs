@@ -6,7 +6,8 @@
 //
 // Covers: Elysium wallets; launch refusals (empty wallet, an initial buy over the 10% cap, a pair with no HYPE pool, a
 // garbage pair, a blocked pair, a paused launchpad); launches paired with HYPE, USDC, an earlier launch and a token the
-// launchpad has never seen (which the bot registers first); trading through the router (sniper tax, then normal fees);
+// launchpad has never seen (which the bot registers first); an RPC that fails during a launch, which must never launch or
+// swap twice; trading through the router (sniper tax, then normal fees);
 // claiming creator fees and holder rewards; a personal launch; /launchcheck.
 //
 // usage: npm run build, then
@@ -66,6 +67,8 @@ const TELEGRAM_PORT = 8391;
 const DB_PORT = 5744;
 const ANVIL_PORT = 8546;
 const ANVIL_URL = `http://127.0.0.1:${ANVIL_PORT}`;
+// The bot reaches the fork through a relay, which can cut the connection the way a real RPC outage does.
+const RELAY_PORT = 8547;
 const DEAD_RPC = "http://127.0.0.1:9";
 const FAKE = `http://127.0.0.1:${TELEGRAM_PORT}`;
 const IMAGE_URL = `${FAKE}/image.png`;
@@ -390,7 +393,7 @@ async function launchOnce(id, { by = U.admin, mode = "group" } = {}) {
   const go = tap(by, GROUP, `confirm_launch:${mode}:${id}`, { messageId: card.result.message_id });
   const done = await waitFor(
     go,
-    (c) => messageTo(GROUP)(c) && (c.payload.text.includes("Launched ") || /Launch job #\d+ failed/.test(c.payload.text)),
+    (c) => messageTo(GROUP)(c) && (c.payload.text.includes("Launched ") || /Launch job #\d+ failed|may have launched/.test(c.payload.text)),
     `the launch of #${id}`,
     420_000
   );
@@ -405,6 +408,26 @@ async function walletOf(command, from, chatId) {
   if (!address) throw new Error(`no address in ${command}: ${plain(text)}`);
   return { address: getAddress(address), text };
 }
+
+// ---------- The relay ----------
+/** Decides per request: undefined passes the fork's answer on, "drop" answers 503, "unknown" answers a null result. */
+let outage = () => undefined;
+const relay = http.createServer(async (req, res) => {
+  let body = "";
+  for await (const chunk of req) body += chunk;
+  const { id, method } = JSON.parse(body);
+  // The request reaches the chain either way unless the outage started before it: only the answer gets lost.
+  const before = outage(method, "before");
+  if (before === "drop") return res.writeHead(503).end();
+  const answer = await fetch(ANVIL_URL, { method: "POST", headers: { "content-type": "application/json" }, body });
+  const text = await answer.text();
+  const after = outage(method, "after");
+  if (after === "drop") return res.writeHead(503).end();
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(after === "unknown" ? JSON.stringify({ jsonrpc: "2.0", id, result: null }) : text);
+});
+await new Promise((resolve) => relay.listen(RELAY_PORT, "127.0.0.1", resolve));
+const sentBy = (address) => pub.getTransactionCount({ address });
 
 // ---------- Run ----------
 const env = {
@@ -421,11 +444,12 @@ const env = {
   DRY_RUN: "false",
   SOLANA_RPC_URL: DEAD_RPC,
   ROBINHOOD_RPC_URL: DEAD_RPC,
-  ELYSIUM_RPC_URL: ANVIL_URL,
+  ELYSIUM_RPC_URL: `http://127.0.0.1:${RELAY_PORT}`,
   ELYSIUM_FACTORY: FACTORY,
   ELYSIUM_ROUTER: ROUTER,
   PINATA_JWT: "e2e-not-a-real-key",
-  LAUNCH_JOB_MAX_ATTEMPTS: "1",
+  LAUNCH_JOB_MAX_ATTEMPTS: "3",
+  LAUNCH_RETRY_DELAY_MS: "1000",
   RATE_LIMIT_MAX_UPDATES: "2000",
   ALLOW_PRIVATE_IMAGE_URLS: "true",
   MAX_IMAGE_BYTES: "100000",
@@ -641,6 +665,52 @@ await scenario("a launch paired with USDC", async () => {
   check("its pool pairs it with USDC", [key.currency0, key.currency1].includes(USDC), JSON.stringify(key));
   check("the initial buy landed", (await tokenBalance(result.token, groupWallet)) > 0n);
   check("no USDC was left stranded in the wallet", (await tokenBalance(USDC, groupWallet)) < 10_000n, String(await tokenBalance(USDC, groupWallet)));
+});
+
+await scenario("an RPC outage right after the launch is sent", async () => {
+  await setHype(groupWallet, 5);
+  const id = await submitApproved("Fork Outage", "FOUT", "Pair: HYPE\nDevBuyHype: 0.05");
+  const before = await sentBy(groupWallet);
+  let cutAt;
+  outage = (method, when) => {
+    if (method === "eth_sendRawTransaction" && when === "after") cutAt ??= Date.now();
+    return cutAt && Date.now() - cutAt < 15_000 ? "drop" : undefined;
+  };
+  const result = await launch(id);
+  outage = () => undefined;
+  check("the outage happened", Boolean(cutAt));
+  check("the launch is found once the RPC is back", Boolean(result.token), plain(result.done ?? result.refused));
+  check("the wallet sent one transaction", (await sentBy(groupWallet)) - before === 1, String((await sentBy(groupWallet)) - before));
+});
+
+await scenario("a launch the RPC never confirms", async () => {
+  await setHype(groupWallet, 5);
+  const id = await submitApproved("Fork Unknown", "FUNK", "Pair: HYPE\nDevBuyHype: 0.05");
+  const before = await sentBy(groupWallet);
+  outage = (method, when) => (method === "eth_getTransactionReceipt" && when === "after" ? "unknown" : undefined);
+  const result = await launch(id);
+  outage = () => undefined;
+  check("the group is told it may have launched", /may have launched/.test(result.refused ?? ""), plain(result.refused ?? result.done));
+  check("...with a link to the transaction", /href="[^"]+\/tx\/0x[0-9a-f]{64}"/.test(result.refused ?? ""));
+  await sleep(12_000);
+  check("the bot doesn't launch it again", (await sentBy(groupWallet)) - before === 1, String((await sentBy(groupWallet)) - before));
+});
+
+await scenario("an RPC outage after the HYPE swap", async () => {
+  await setHype(groupWallet, 5);
+  const id = await submitApproved("Fork Swap", "FSWP", "Pair: USDC\nDevBuyHype: 0.05");
+  const before = await sentBy(groupWallet);
+  let swapped = false;
+  outage = (method, when) => {
+    if (swapped) return "drop";
+    if (method === "eth_getTransactionReceipt" && when === "after") swapped = true;
+    return undefined;
+  };
+  const result = await launch(id);
+  outage = () => undefined;
+  check("the group is told about the swap", /stopped after the bot swapped 0\.05 HYPE for USDC/.test(plain(result.refused ?? "")), plain(result.refused ?? result.done));
+  await sleep(12_000);
+  check("the bot doesn't swap again", (await sentBy(groupWallet)) - before === 1, String((await sentBy(groupWallet)) - before));
 });
 
 await scenario("a launch paired with an earlier launch", async () => {

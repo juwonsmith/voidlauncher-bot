@@ -80,10 +80,6 @@ const envSchema = z.object({
   LAUNCH_CONFIRM_ATTEMPTS: z.coerce.number().int().positive().default(20),
   LAUNCH_CONFIRM_DELAY_MS: z.coerce.number().int().positive().default(3000),
   LAUNCH_JOB_MAX_ATTEMPTS: z.coerce.number().int().positive().default(3),
-  REQUIRE_LAUNCH_CONFIRMATION: z
-    .string()
-    .default("false")
-    .transform((value) => value.toLowerCase() === "true"),
   MAX_IMAGE_BYTES: z.coerce.number().int().positive().default(2_000_000),
   IMAGE_DOWNLOAD_TIMEOUT_MS: z.coerce.number().int().positive().default(15_000),
   // Tests only: lets a local fake server stand in for an image host.

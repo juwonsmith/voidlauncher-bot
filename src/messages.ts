@@ -206,6 +206,20 @@ export function commandHelpMessage(): string {
   ].join("\n");
 }
 
+/** The launch went out but the bot never saw it land: nobody should launch again before looking. */
+export function launchUnconfirmedMessage(proposalId: number, sent: { explorerUrl: string; mint?: string }): string {
+  return [
+    `&#9888; <b>#${proposalId} may have launched. Check before launching again.</b>`,
+    "",
+    "The launch was sent, but the network didn't confirm it in time. To avoid a second coin and a second dev buy, the bot won't send it again by itself.",
+    "",
+    `<a href="${escapeAttr(sent.explorerUrl)}">Check it on the explorer</a>. If it isn't there after a few minutes, it didn't launch and you can launch again.`,
+    sent.mint ? `&#129689; CA: <code>${escapeHtml(sent.mint)}</code>` : undefined
+  ]
+    .filter((line) => line !== undefined)
+    .join("\n");
+}
+
 export function launchMessage(result: LaunchResult): string {
   const links = result.mint ? launchLinks(result.mint, result.launchpad) : [];
 

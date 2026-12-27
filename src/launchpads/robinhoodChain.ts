@@ -13,6 +13,10 @@ import { config } from "../config.js";
 
 export const ROBINHOOD_EXPLORER_URL = "https://robinhoodchain.blockscout.com";
 
+export function robinhoodTxUrl(hash: string): string {
+  return `${ROBINHOOD_EXPLORER_URL}/tx/${hash}`;
+}
+
 export const robinhoodChain = defineChain({
   id: 4663,
   name: "Robinhood Chain",
