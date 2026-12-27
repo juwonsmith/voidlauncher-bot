@@ -489,6 +489,26 @@ const database = new PGLiteSocketServer({ db: pglite, port: DB_PORT, host: "127.
 await database.start();
 await new Promise((resolve) => telegram.listen(TELEGRAM_PORT, "127.0.0.1", resolve));
 
+// The fork downloads every storage slot the first time it's read, so the bot's first look at the HYPE/USDC pools takes
+// minutes here (about 12 seconds on the real chain). Do that look once before the bot starts.
+const warmStart = Date.now();
+const warmUp = `
+  const { planElysiumLaunch } = await import(process.argv[1]);
+  for (let attempt = 1; ; attempt++) {
+    try { await planElysiumLaunch({ id: 0, launchpad: "elysium", name: "Warm", symbol: "WARM", pairAsset: "USDC", devBuyEth: 0.1 }); process.exit(0); }
+    catch (error) { if (attempt >= 8) { console.error(error.message.slice(0, 300)); process.exit(1); } }
+  }`;
+await new Promise((resolve, reject) => {
+  const child = spawn(process.execPath, ["--input-type=module", "-e", warmUp, pathToFileURL(path.join(DIST, "launchpads", "elysium.js")).href], {
+    cwd: WORK_DIR,
+    env,
+    stdio: ["ignore", "ignore", "inherit"]
+  });
+  children.push(child);
+  child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error("couldn't load the HYPE/USDC pools into the fork"))));
+});
+console.log(`fork warmed up in ${Math.round((Date.now() - warmStart) / 1000)} s`);
+
 const crashes = [];
 const bot = spawn(
   process.execPath,

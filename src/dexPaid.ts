@@ -109,6 +109,11 @@ const watched = new Map<number, { order: DexOrderRecord; submitTries: number }>(
 let watchTimer: NodeJS.Timeout | undefined;
 let telegram: Telegraf["telegram"] | undefined;
 
+/** Payments being sent right now. */
+export function dexPaymentsInFlight(): number {
+  return paying.size;
+}
+
 export function registerDexPaid(bot: Telegraf, helpers: DexPaidHelpers): void {
   telegram = bot.telegram;
 
@@ -132,10 +137,20 @@ export function registerDexPaid(bot: Telegraf, helpers: DexPaidHelpers): void {
     if (!draft || (draft.step !== "icon" && draft.step !== "header") || !repliesTo(ctx.message, draft)) return next();
     const photo = ctx.message.photo.at(-1);
     if (!photo) return;
-    const problem = listingImageProblem(draft.step, photo.width, photo.height);
-    if (problem) return void (await ctx.reply(problem));
-    draft[draft.step] = `telegram:${photo.file_id}`;
-    await ask(ctx, draft, nextStep(draft.step));
+    try {
+      const problem = listingImageProblem(draft.step, photo.width, photo.height);
+      if (problem) return void (await ctx.reply(problem));
+      draft[draft.step] = `telegram:${photo.file_id}`;
+      await ask(ctx, draft, nextStep(draft.step));
+    } catch (error) {
+      await ctx.reply(helpers.formatError(error), telegramReplyOptions);
+    }
+  });
+
+  bot.on("document", async (ctx, next) => {
+    const draft = draftFor(ctx);
+    if (!draft || (draft.step !== "icon" && draft.step !== "header") || !repliesTo(ctx.message, draft)) return next();
+    await ctx.reply("Send the image as a photo rather than a file, or paste an https link to it.");
   });
 
   bot.action(/^dexpaid:(keep|skip|cancel|quote):(description|icon|header|links|review):(\d+)$/, (ctx) =>
@@ -634,7 +649,8 @@ async function checkOrder(entry: { order: DexOrderRecord; submitTries: number })
   }
 
   if (order.status === "submitted") {
-    const status = await dexProfileStatus(order.tokenAddress);
+    // A few minutes early, because DexScreener's clock isn't this one.
+    const status = await dexProfileStatus(order.tokenAddress, new Date(Date.parse(order.createdAt) - 5 * 60_000));
     if (status === "approved") {
       await finish(order, "approved");
       await notify(

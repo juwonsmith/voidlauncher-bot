@@ -4,7 +4,8 @@
 import { encodeFunctionData, getAddress, isAddress, parseAbi, zeroAddress, type Hex } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { PONS_FACTORY } from "../launchpads/pons.js";
-import { ROBINHOOD_EXPLORER_URL, robinhoodPublicClient, robinhoodWalletClient } from "../launchpads/robinhoodChain.js";
+import { UnconfirmedTransactionError, sendEvmTransaction } from "../launchpads/evmLaunch.js";
+import { robinhoodPublicClient, robinhoodTxUrl, robinhoodWalletClient } from "../launchpads/robinhoodChain.js";
 import type { ClaimRun } from "./types.js";
 
 // docs.ponsfamily.com/docs/v2#contracts
@@ -43,6 +44,7 @@ export async function planPonsFeeClaims(walletAddress: string, tokens: string[])
     const launch = await client
       .readContract({ address: PONS_FACTORY, abi: ponsFeeAbi, functionName: "getLaunchedToken", args: [getAddress(token)] })
       .catch(() => undefined);
+    // The bot only launches ETH pairs. A coin paired with another token pays its fees in that token, outside this escrow.
     if (!launch?.exists || launch.creatorFeeRecipient !== wallet || launch.pairToken !== zeroAddress) continue;
 
     const [graduated, quoteFees, creatorTax] = await Promise.all([
@@ -123,10 +125,10 @@ export async function claimPonsFees(privateKey: Hex, plan: PonsFeePlan): Promise
 /** Simulates first so a revert costs no gas, then sends and waits for the receipt. */
 async function sendCall(client: Client, account: PrivateKeyAccount, to: Hex, data: Hex, label: string): Promise<Hex> {
   await client.call({ account, to, data });
-  const hash = await robinhoodWalletClient(account).sendTransaction({ to, data });
-  const receipt = await client.waitForTransactionReceipt({ hash, timeout: 120_000 });
-  if (receipt.status !== "success") throw new Error(`${label} reverted on-chain: ${ROBINHOOD_EXPLORER_URL}/tx/${hash}`);
-  return hash;
+  const sender = { publicClient: client, walletClient: robinhoodWalletClient(account), txUrl: robinhoodTxUrl };
+  const receipt = await sendEvmTransaction(sender, { to, data });
+  if (receipt.status !== "success") throw new Error(`${label} reverted on-chain: ${robinhoodTxUrl(receipt.transactionHash)}`);
+  return receipt.transactionHash;
 }
 
 function sweepData(): Hex {
@@ -135,6 +137,7 @@ function sweepData(): Hex {
 }
 
 function evmErrorText(error: unknown, wallet?: string): string {
+  if (error instanceof UnconfirmedTransactionError) return `sent but not confirmed yet: ${robinhoodTxUrl(error.hash)}`;
   const message = error instanceof Error ? ((error as { shortMessage?: string }).shortMessage ?? error.message) : String(error);
   if (wallet && /insufficient funds|exceeds the balance/i.test(message)) {
     return `the Robinhood launch wallet needs a little ETH for gas. Send about 0.0005 ETH to ${wallet} and try again.`;

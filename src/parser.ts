@@ -1,5 +1,6 @@
 import { z } from "zod";
-import type { CoinIdeaInput, Launchpad, Proposal } from "./types.js";
+import { parseDecimalAmount } from "./amounts.js";
+import { isEvmLaunchpad, type CoinIdeaInput, type Launchpad, type Proposal } from "./types.js";
 
 const launchpads = new Set<Launchpad>(["pumpfun", "bonk", "bags", "robinhood", "elysium"]);
 // These become link buttons, and Telegram refuses a whole message over a link it doesn't accept.
@@ -52,22 +53,31 @@ export function parseIdea(text: string): CoinIdeaInput {
   const launchpad = normalizeLaunchpad(rawLaunchpad);
   const fields = new Map<string, string>();
 
+  let lastField = "";
   for (const line of lines) {
     const separatorIndex = line.indexOf(":");
-    if (separatorIndex === -1) continue;
-    const key = line.slice(0, separatorIndex).trim().toLowerCase();
-    const value = line.slice(separatorIndex + 1).trim();
-    fields.set(key, value);
+    const key = line.slice(0, Math.max(0, separatorIndex)).trim().toLowerCase();
+    if (!IDEA_FIELDS.has(key)) {
+      // A description can run over several lines. Anything else is a typo, and skipping it would launch without it.
+      if (lastField === "description" && !/^[a-z/ ]{1,20}:/i.test(line)) {
+        fields.set(lastField, `${fields.get(lastField)} ${line}`);
+        continue;
+      }
+      throw new Error(`I don't know what "${line.slice(0, 60)}" is. Start each line with one of: ${IDEA_FIELD_NAMES}.`);
+    }
+    fields.set(key, line.slice(separatorIndex + 1).trim());
+    lastField = key;
   }
+  assertFieldsFit(launchpad, fields);
 
   const rawIdea = {
     launchpad,
     name: fields.get("name"),
-    symbol: fields.get("symbol"),
+    symbol: (fields.get("symbol") ?? fields.get("ticker"))?.replace(/^\$/, ""),
     description: fields.get("description"),
     website: optional(fields.get("website")),
     telegram: optional(fields.get("telegram")),
-    twitter: optional(fields.get("twitter") ?? fields.get("x")),
+    twitter: optional(fields.get("twitter") ?? fields.get("x") ?? fields.get("twitter/x")),
     image: optional(fields.get("image")),
     devBuySol: parseAmount("DevBuySol", fields.get("devbuysol")),
     devBuyEth: fields.has("devbuyeth") ? parseAmount("DevBuyEth", fields.get("devbuyeth")) : parseAmount("DevBuyHype", fields.get("devbuyhype")),
@@ -80,11 +90,36 @@ export function parseIdea(text: string): CoinIdeaInput {
   return ideaSchema.parse(rawIdea);
 }
 
-/** An amount field. Number("abc") is NaN, which zod reports without saying which field it was. */
+const IDEA_FIELD_NAMES =
+  "Name, Symbol, Description, Website, Telegram, Twitter, Image, DevBuySol, DevBuyEth, DevBuyHype, Pair, HolderRewards, Cashback, FeeShares";
+const IDEA_FIELDS = new Set([
+  ...IDEA_FIELD_NAMES.toLowerCase().split(", "),
+  "ticker",
+  "x",
+  "twitter/x",
+  "pairasset",
+  "rewards",
+  "pumpfuncashback",
+  "pumpfunfeeshares"
+]);
+
+/** Refuses a setting the chosen launchpad doesn't have, instead of dropping it. */
+function assertFieldsFit(launchpad: Launchpad, fields: Map<string, string>): void {
+  const only = (names: string[], fits: boolean, where: string) => {
+    const used = names.find((name) => fields.get(name));
+    if (used && !fits) throw new Error(`${used} is only for ${where}, and this idea is for ${launchpad}.`);
+  };
+  only(["devbuysol"], !isEvmLaunchpad(launchpad), "Solana launchpads");
+  only(["devbuyeth"], launchpad === "robinhood", "Robinhood Chain");
+  only(["devbuyhype", "pair", "pairasset", "holderrewards", "rewards"], launchpad === "elysium", "Elysium");
+  only(["cashback", "pumpfuncashback", "feeshares", "pumpfunfeeshares"], launchpad === "pumpfun", "Pump.fun");
+}
+
+/** An amount field, naming it when it isn't a number. */
 function parseAmount(field: string, value: string | undefined): number | undefined {
   if (!value) return undefined;
-  const amount = Number(value);
-  if (!Number.isFinite(amount)) throw new Error(`${field} must be a number, like 0.01.`);
+  const amount = parseDecimalAmount(value);
+  if (amount === undefined) throw new Error(`${field} must be a number, like 0.01.`);
   return amount;
 }
 

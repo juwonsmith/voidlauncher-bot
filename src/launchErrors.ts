@@ -5,6 +5,9 @@
 /** Don't try again automatically: trying again can't help, or it would spend again. */
 export class LaunchStoppedError extends Error {}
 
+/** Nothing was sent, but someone has to change something before this launch can work. */
+export class NonRetryableLaunchError extends LaunchStoppedError {}
+
 /** The launch went out and its outcome is unknown. People have to look before launching again. */
 export class LaunchSentError extends LaunchStoppedError {
   constructor(
@@ -20,15 +23,19 @@ export class LaunchSentError extends LaunchStoppedError {
   }
 }
 
+/** Nothing was sent, and trying again soon may work, whatever the message says. */
+export class LaunchRetryError extends Error {}
+
 /** Whether a failed launch job may go back in the queue. Only for failures from before anything was sent. */
 export function isRetryableLaunchJobError(error: unknown): boolean {
   if (error instanceof LaunchStoppedError) return false;
+  if (error instanceof LaunchRetryError) return true;
   const message = error instanceof Error ? error.message : String(error);
   if (/submitted|signature|solscan|not confirmed|confirmed later|on-chain|already landed/i.test(message)) return false;
   if (/insufficient|needs more SOL|daily launch limit|MAX_DEV_BUY|missing|invalid|rejected|not found|expected approved/i.test(message)) {
     return false;
   }
-  return isTransientNetworkError(error) || /fetch failed|timeout|ECONNRESET|429|500|502|503|504/i.test(message);
+  return isTransientNetworkError(error) || /fetch failed|timeout|ECONNRESET|(?<![\d.,])(429|500|502|503|504)(?![\d.,]*\d)/i.test(message);
 }
 
 export function isTransientNetworkError(error: unknown): boolean {

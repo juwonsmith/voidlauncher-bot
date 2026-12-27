@@ -69,13 +69,13 @@ export async function submitDexPayment(orderUUID: string, paymentSignature: stri
 }
 
 /** The status of the token's newest DexScreener profile order ("processing", "approved", ...), or undefined for none. */
-export async function dexProfileStatus(tokenAddress: string): Promise<string | undefined> {
+export async function dexProfileStatus(tokenAddress: string, paidSince?: Date): Promise<string | undefined> {
   const response = await fetch(
     `${config.DEXSCREENER_API_URL.replace(/\/+$/, "")}/orders/v1/solana/${encodeURIComponent(tokenAddress)}`,
     { headers: { accept: "application/json" }, signal: AbortSignal.timeout(TIMEOUT_MS) }
   );
   if (!response.ok) throw new Error(`DexScreener: ${response.status} ${response.statusText}`);
-  return profileOrderStatus(await response.json());
+  return profileOrderStatus(await response.json(), paidSince);
 }
 
 /** The RPC answered and refused: a transaction refused this way was never sent. */

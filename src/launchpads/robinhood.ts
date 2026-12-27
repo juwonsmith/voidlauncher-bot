@@ -1,6 +1,7 @@
 // Bags launches on Robinhood Chain: the backup Robinhood launchpad, used when ROBINHOOD_LAUNCHPAD=bags.
-import { encodeFunctionData, formatEther, getAddress, parseEther, parseEventLogs, zeroAddress, type Address, type Log } from "viem";
+import { encodeFunctionData, formatEther, getAddress, parseEventLogs, zeroAddress, type Address, type Log } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { parseDecimalEther } from "../amounts.js";
 import { config } from "../config.js";
 import type { LaunchResult, Proposal } from "../types.js";
 import { sendEvmLaunch } from "./evmLaunch.js";
@@ -117,7 +118,7 @@ export async function launchWithRobinhoodBags(
     abi: bagsFactoryAbi,
     functionName: "creationFee"
   });
-  const initialBuyWei = parseEther(String(proposal.devBuyEth ?? config.DEFAULT_DEV_BUY_ETH));
+  const initialBuyWei = parseDecimalEther(proposal.devBuyEth ?? config.DEFAULT_DEV_BUY_ETH);
   const args = [
     proposal.name,
     proposal.symbol,
@@ -152,7 +153,7 @@ export async function launchWithRobinhoodBags(
   const created = findTokenCreated(receipt.logs);
   if (!created) console.warn(`[launch:${proposal.id}] Robinhood launch ${hash} succeeded but TokenCreated did not decode`);
 
-  const platformFee = await sendRobinhoodPlatformFee(walletClient);
+  const platformFee = await sendRobinhoodPlatformFee(publicClient, walletClient);
 
   return {
     launchpad: "robinhood",

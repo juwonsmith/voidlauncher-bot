@@ -297,7 +297,10 @@ async function createEncryptedEvmWallet(scope: WalletScope, scopeId: string): Pr
 }
 
 async function createPumpPortalWallet(scope: WalletScope, scopeId: string): Promise<StoredWallet> {
-  const response = await fetch("https://pumpportal.fun/api/create-wallet", { method: "GET" });
+  const response = await fetch("https://pumpportal.fun/api/create-wallet", {
+    method: "GET",
+    signal: AbortSignal.timeout(30_000)
+  });
   const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
   if (!response.ok) {
     throw new Error(`PumpPortal wallet creation failed: ${response.status} ${response.statusText}`);
@@ -375,6 +378,11 @@ export function encryptMintSecret(secretKeyBase58: string): string {
 
 export function decryptMintSecret(encryptedSecret: string): string {
   return decryptSecretString(encryptedSecret);
+}
+
+/** A pool mint's key. Workers encrypt them; ones from before that are plain base58, which never contains a dot. */
+export function readPoolMintSecret(stored: string): string {
+  return stored.includes(".") ? decryptSecretString(stored) : stored;
 }
 
 /** Fails startup instead of silently creating a key that a redeploy would throw away, or running with a mistyped one. */

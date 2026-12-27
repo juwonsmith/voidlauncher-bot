@@ -1,6 +1,6 @@
 // Creator-fee claiming for the bot's launch wallets. Every launch makes its launch wallet the coin's fee receiver;
 // claiming pulls the fees into that wallet, and the group (or member) moves them on by exporting the wallet's key.
-import { getWallet, listEarlierGroupWallets, listLaunchedMints, type StoredWallet } from "../db.js";
+import { getWallet, listAllLaunchedMints, listEarlierGroupWallets, listLaunchedMints, type StoredWallet } from "../db.js";
 import { ROBINHOOD_EXPLORER_URL } from "../launchpads/robinhoodChain.js";
 import { escapeHtml } from "../messages.js";
 import { exportWalletSecretBase58, getRobinhoodWalletSecret } from "../wallets.js";
@@ -61,6 +61,10 @@ async function launchWallets(scope: FeeClaimScope, chain: FeeChain): Promise<Arr
   return [...(current ? [{ wallet: current, earlier: false }] : []), ...earlier.map((wallet) => ({ wallet, earlier: true }))];
 }
 
+async function planElysiumWallet(wallet: string) {
+  return planElysiumFeeClaims(wallet, await listLaunchedMints(wallet, "elysium"), await listAllLaunchedMints("elysium"));
+}
+
 /** What each of the scope's launch wallets can claim right now. Read-only. */
 export async function checkCreatorFees(scope: FeeClaimScope): Promise<ChainFeeStatus[]> {
   const statuses: ChainFeeStatus[] = [];
@@ -79,7 +83,7 @@ export async function checkCreatorFees(scope: FeeClaimScope): Promise<ChainFeeSt
         status.sources.push({ label: "Pump.fun", amount: totals.pumpfun }, { label: "Bags", amount: totals.bags });
         if (plan.bagsError) status.notes.push(`Bags couldn't be checked: ${plan.bagsError}`);
       } else if (chain === "elysium") {
-        const plan = await planElysiumFeeClaims(wallet.address, await listLaunchedMints(wallet.address, "elysium"));
+        const plan = await planElysiumWallet(wallet.address);
         for (const source of plan.sources) {
           const unit = { symbol: source.asset.symbol, decimals: source.asset.decimals };
           status.sources.push({ label: "Creator fees", amount: source.creator, ...unit }, { label: "Holder rewards", amount: source.holder, ...unit });
@@ -114,7 +118,7 @@ export async function claimCreatorFees(scope: FeeClaimScope): Promise<ChainClaim
         const { privateKey } = await getRobinhoodWalletSecret(scope.kind, wallet.scopeId);
         run = await claimElysiumFees(
           privateKey,
-          await planElysiumFeeClaims(wallet.address, await listLaunchedMints(wallet.address, "elysium"))
+          await planElysiumWallet(wallet.address)
         );
       } else {
         const { privateKey } = await getRobinhoodWalletSecret(scope.kind, wallet.scopeId);

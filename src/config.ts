@@ -57,6 +57,8 @@ const envSchema = z.object({
   BALANCE_CHECK_ATTEMPTS: z.coerce.number().int().positive().default(3),
   DEFAULT_DEV_BUY_SOL: z.coerce.number().positive().default(0.01),
   MAX_DEV_BUY_SOL: z.coerce.number().min(0).default(0),
+  MAX_DEV_BUY_ETH: z.coerce.number().min(0).default(0),
+  MAX_DEV_BUY_HYPE: z.coerce.number().min(0).default(0),
   GROUP_DAILY_LAUNCH_LIMIT: z.coerce.number().int().min(0).default(0),
   USER_DAILY_LAUNCH_LIMIT: z.coerce.number().int().min(0).default(0),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(10_000),

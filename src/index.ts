@@ -1,6 +1,7 @@
 import { Context, Telegraf } from "telegraf";
 import type { InlineKeyboardButton } from "telegraf/types";
-import { PublicKey } from "@solana/web3.js";
+import { Keypair, PublicKey } from "@solana/web3.js";
+import bs58 from "bs58";
 import http from "node:http";
 import { ZodError } from "zod";
 import { config, requireAdmin } from "./config.js";
@@ -14,11 +15,12 @@ import {
   nextLaunchJobRunAt,
   completeLaunchJob,
   cancelCustomCaOrder,
-  createCustomCaOrder,
   fulfillCustomCaOrder,
   getCustomCaOrder,
   listPendingCustomCaOrders,
   type CustomCaOrder,
+  type LaunchJob,
+  cancelQueuedLaunch,
   createProposal,
   enqueueLaunchJob,
   failLaunchJob,
@@ -28,13 +30,19 @@ import {
   countOpenCustomCaOrdersByCreator,
   countPendingProposalsByCreator,
   failStaleLaunchJobs,
-  moveProposalsToChat,
+  findSuccessfulLaunch,
+  getActiveLaunchJob,
+  latestUnknownLaunch,
+  touchLaunchJob,
+  LAUNCH_HEARTBEAT_MS,
+  saveWizardDraft,
+  deleteWizardDraft,
+  loadWizardDrafts,
   recentLaunchAttempts,
   recentLaunchJobs,
   markLaunched,
   quarantineInexactVanityMints,
   rejectProposal,
-  listWallets,
   updateProposalCashback,
   updateProposalFeeShares,
   assertDatabaseReady,
@@ -54,11 +62,13 @@ import {
   type FeeClaimScope
 } from "./feeClaims/index.js";
 import { launchOnEvm, launchProposal, readRobinhoodLaunchFeeEth, robinhoodLaunchpadName } from "./launchpads/index.js";
-import { elysiumEnabled, elysiumLaunchProblems, elysiumMinimumHype, getHypeBalance, planElysiumLaunch } from "./launchpads/elysium.js";
+import { checkElysiumLaunch, elysiumEnabled, elysiumMinimumHype, getHypeBalance, planElysiumLaunch } from "./launchpads/elysium.js";
 import { launchWithBags } from "./launchpads/bags.js";
 import {
   launchWithPumpFunSdk,
   launchWithPumpPortalApiKey,
+  recoverAbandonedMints,
+  retryPumpFunFeeSharing,
   sendPlatformFeeIfEnabled,
   type PlatformFeeResult,
   inspectLaunchOnchain,
@@ -69,6 +79,9 @@ import {
   errorMessage,
   escapeAttr,
   escapeHtml,
+  explorerName,
+  explorerTxUrl,
+  feeShareLabel,
   helpKeyboard,
   helpMessage,
   commandHelpMessage,
@@ -84,7 +97,11 @@ import {
   wizardQuestionMessage
 } from "./messages.js";
 import { parseIdea, validateIdea } from "./parser.js";
-import { registerDexPaid } from "./dexPaid.js";
+import { parseDecimalAmount } from "./amounts.js";
+import { dexPaymentsInFlight, registerDexPaid } from "./dexPaid.js";
+import { normalizeFeeShareSetting } from "./feeShares.js";
+import { LaunchChecks } from "./launchChecks.js";
+import { effectiveCashback } from "./launchSettings.js";
 import { WIZARD_BUTTON_BUSY, WIZARD_BUTTON_STALE, wizardButtonFitsStep, type DraftStep } from "./wizardSteps.js";
 import { evmNativeSymbol, isEvmLaunchpad, type CoinIdeaInput, type Launchpad, type LaunchResult, type Proposal } from "./types.js";
 import {
@@ -198,10 +215,16 @@ const grinderApi: GrinderApi = {
   submitResult: storeCustomCaResult
 };
 const activeFeeClaims = new Set<string>();
+/** Launched ideas whose fee sharing is being set up again. */
+const activeFeeRetries = new Set<number>();
 const SETTINGS_REFUSED = "Only the idea's creator (until it's approved, from a DM or its group) and its group's admins can edit this.";
 const CANCEL_REFUSED = "Only the idea's creator and its group's admins can cancel this.";
 const BUTTON_NOT_ON_MESSAGE = "That button isn't on this message.";
 const DM_IDEA_NOTE = "Ideas sent here are reviewed by the bot's operators. For your group's admins to review it, submit it in the group.";
+const SETTINGS_WAIT = "A launch of this idea is queued or running, so its settings can't change right now.";
+const DRAFT_GONE = "No draft in progress. Start with /idea.";
+const DRAFT_TTL_MS = 24 * 60 * 60_000;
+const REJECTION_TTL_MS = 60 * 60_000;
 const MAX_PENDING_IDEAS_PER_CREATOR = 5;
 const MAX_OPEN_CUSTOM_CA_ORDERS_PER_CREATOR = 2;
 
@@ -218,21 +241,34 @@ interface Draft {
   inGroup?: boolean;
   /** A button press is being handled; the step only changes partway through, so a second press has to wait. */
   handlingPress?: boolean;
+  /** Asked for a typed amount, so in a group a plain number counts as the answer without being a reply. */
+  awaitingAmount?: boolean;
+  touchedAt: number;
 }
 
 interface RejectionDraft {
   proposalId: number;
   promptMessageId?: number;
+  createdAt: number;
 }
 
 bot.use(async (ctx, next) => {
   const chatId = ctx.chat?.id ?? "unknown-chat";
   const fromId = ctx.from?.id ?? "unknown-user";
-  const text = "message" in ctx.update && "text" in ctx.update.message ? ctx.update.message.text : ctx.updateType;
+  // Only a command's name: what people write in their chats and DMs stays out of the logs.
+  const command = "message" in ctx.update && "text" in ctx.update.message ? /^\/\w+/.exec(ctx.update.message.text)?.[0] : undefined;
   const isGroupMigration =
     "message" in ctx.update && ("migrate_to_chat_id" in ctx.update.message || "migrate_from_chat_id" in ctx.update.message);
-  if (!isGroupMigration && isRateLimited(String(chatId), String(fromId))) return;
-  logInfo("telegram_update", { chatId, fromId, updateType: ctx.updateType, text });
+  const limit = isGroupMigration ? undefined : rateLimit(String(chatId), String(fromId));
+  if (limit) {
+    // A press always gets an answer, or its button keeps spinning. A chat hears about it once, and only if it asked for something.
+    if (ctx.callbackQuery) await safeAnswerCallback(ctx, "Too many taps. Wait a few seconds and try again.");
+    else if (limit === "first" && (command || ctx.chat?.type === "private")) {
+      await ctx.reply("That's a lot of messages at once. Wait a few seconds and send the last one again.").catch(() => undefined);
+    }
+    return;
+  }
+  logInfo("telegram_update", { chatId, fromId, updateType: ctx.updateType, command });
   return next();
 });
 
@@ -298,7 +334,7 @@ bot.command("deletecheck", async (ctx) => {
       `Deleted command message: <b>${commandMessageDeleted ? "yes" : "no"}</b>`,
       "",
       canDelete
-        ? "If command deletion says no, check the bot logs for Telegram's exact error."
+        ? "If command deletion says no, the bot's operator can see Telegram's exact error in its logs."
         : "Enable admin permission: Delete messages."
     ].join("\n"),
     telegramReplyOptions
@@ -586,9 +622,17 @@ bot.action(/^claim_fees:(group|user):(-?\d+)$/, async (ctx) => {
     return;
   }
   activeFeeClaims.add(lockKey);
-  await safeAnswerCallback(ctx, "Claiming...");
-  await safeEditMessageText(ctx, "&#9203; <b>Claiming creator fees...</b>\nThis can take a minute.", []);
-  inBackground(ctx, "creator_fee_claim_failed", () => runFeeClaim(ctx, scope).finally(() => activeFeeClaims.delete(lockKey)));
+  inBackground(ctx, "creator_fee_claim_failed", async () => {
+    try {
+      await safeAnswerCallback(ctx, "Claiming...");
+      await safeEditMessageText(ctx, "&#9203; <b>Claiming creator fees...</b>\nThis can take a minute.", []).catch((error) =>
+        logError("creator_fee_progress_failed", error)
+      );
+      await runFeeClaim(ctx, scope);
+    } finally {
+      activeFeeClaims.delete(lockKey);
+    }
+  });
 });
 
 bot.action(/^claim_fees_cancel:(group|user):(-?\d+)$/, async (ctx) => {
@@ -614,8 +658,8 @@ bot.command("idea", async (ctx) => {
 
     const idea = parseIdea(ctx.message.text);
     assertLaunchpadOn(idea.launchpad);
+    if (!idea.image) throw new Error("An idea needs an image to launch. Add a line like Image: https://example.com/logo.png, or use /idea on its own to upload one.");
     if (idea.pumpfunFeeShares !== undefined) {
-      if (idea.launchpad !== "pumpfun") throw new Error("FeeShares only applies to Pump.fun ideas.");
       idea.pumpfunFeeShares = normalizeFeeShareSetting(idea.pumpfunFeeShares);
     }
     if (!senderChatOf(ctx)) await assertCanSubmitIdea(from.id);
@@ -630,16 +674,17 @@ bot.command("idea", async (ctx) => {
 
 bot.command("skip", async (ctx) => {
   const key = draftKey(ctx);
-  const draft = key ? drafts.get(key) : undefined;
-  if (!draft) return ctx.reply("No active draft. Start with /idea.");
-  if (!canSkipStep(draft.step)) return ctx.reply("This step is required.");
-
-  return advanceWizard(ctx, draft);
+  const draft = draftFor(key);
+  if (!draft) return ctx.reply(DRAFT_GONE);
+  await answerDraft(ctx, draft, async () => {
+    if (!canSkipStep(draft.step)) throw new Error("This step is required.");
+    await advanceWizard(ctx, draft);
+  });
 });
 
 bot.command("cancel", async (ctx) => {
   const key = draftKey(ctx);
-  const cancelledDraft = key ? drafts.delete(key) : false;
+  const cancelledDraft = key ? dropDraft(key) : false;
   const cancelledRejection = key ? rejectionDrafts.delete(key) : false;
   if (!cancelledDraft && !cancelledRejection) return ctx.reply("No active draft to cancel.");
   if (!cancelledDraft) return ctx.reply("Rejection cancelled.");
@@ -648,7 +693,7 @@ bot.command("cancel", async (ctx) => {
 
 bot.on("text", async (ctx, next) => {
   const key = draftKey(ctx);
-  const rejectionDraft = key ? rejectionDrafts.get(key) : undefined;
+  const rejectionDraft = key ? rejectionDraftFor(key) : undefined;
   if (key && rejectionDraft && !ctx.message.text.startsWith("/") && isRejectionReply(ctx, rejectionDraft)) {
     try {
       await applyRejectionText(ctx, key, rejectionDraft, ctx.message.text.trim());
@@ -659,47 +704,33 @@ bot.on("text", async (ctx, next) => {
     return;
   }
 
-  const draft = key ? drafts.get(key) : undefined;
-  if (!key || !draft || ctx.message.text.startsWith("/") || !isWizardReply(ctx, draft)) {
+  const draft = draftFor(key);
+  if (!draft || ctx.message.text.startsWith("/") || !isWizardReply(ctx, draft, ctx.message.text)) {
     return next();
   }
 
-  try {
-    await applyWizardText(ctx, draft, ctx.message.text.trim());
-    await safeDeleteWizardInput(ctx, ctx.message.message_id);
-  } catch (error) {
-    await ctx.reply(formatError(error), telegramReplyOptions);
-  }
+  const answered = await answerDraft(ctx, draft, () => applyWizardText(ctx, draft, ctx.message.text.trim()));
+  if (answered) await safeDeleteWizardInput(ctx, ctx.message.message_id);
 });
 
 bot.on("photo", async (ctx, next) => {
-  const key = draftKey(ctx);
-  const draft = key ? drafts.get(key) : undefined;
-  if (!key || !draft || draft.step !== "image" || !isWizardReply(ctx, draft)) {
-    return next();
-  }
-
+  const draft = draftFor(draftKey(ctx));
+  if (!draft || draft.step !== "image" || !isWizardReply(ctx, draft)) return next();
   const photo = ctx.message.photo.at(-1);
-  if (!photo) return;
+  if (photo) await answerWithImage(ctx, draft, ctx.message.message_id, photo.file_id, validateTelegramPhotoMeta(photo));
+});
 
-  const imageProblem = validateTelegramPhotoMeta(photo);
-  if (imageProblem) {
-    await ctx.reply(
-      [
-        "&#9888; <b>Image rejected</b>",
-        "",
-        escapeHtml(imageProblem),
-        "",
-        "Upload a new image that matches the launch requirements."
-      ].join("\n"),
-      telegramReplyOptions
-    );
-    return;
-  }
-
-  draft.data.image = `telegram:${photo.file_id}`;
-  await advanceWizard(ctx, draft);
-  await safeDeleteWizardInput(ctx, ctx.message.message_id);
+// A picture sent "as a file".
+bot.on("document", async (ctx, next) => {
+  const draft = draftFor(draftKey(ctx));
+  if (!draft || draft.step !== "image" || !isWizardReply(ctx, draft)) return next();
+  const { file_id: fileId, mime_type: type, file_size: size } = ctx.message.document;
+  const problem = !/^image\/(png|jpeg|webp|gif)$/.test(type ?? "")
+    ? "That file isn't a PNG, JPG, WebP or GIF image."
+    : size && size > config.MAX_IMAGE_BYTES
+      ? `Image is too large. Max ${config.MAX_IMAGE_BYTES.toLocaleString()} bytes.`
+      : undefined;
+  await answerWithImage(ctx, draft, ctx.message.message_id, fileId, problem);
 });
 
 // A group that upgrades to a supergroup gets a new chat id; its ideas move with it. Only Telegram can send these.
@@ -941,9 +972,10 @@ bot.command("cashback", async (ctx) => {
     return ctx.reply(formatError(error), telegramReplyOptions);
   }
   const updated = await updateProposalCashback(id, enabled);
+  if (!updated) return ctx.reply(await settingsNotChanged(id));
   audit(ctx, "cashback_updated", id, { enabled });
-  await announceSettingsChange(ctx, updated ?? proposal);
-  return ctx.reply(feeSettingsMessage(updated ?? proposal), telegramReplyOptions);
+  await announceSettingsChange(ctx, updated);
+  return ctx.reply(feeSettingsMessage(updated), telegramReplyOptions);
 });
 
 bot.command("setfees", async (ctx) => {
@@ -951,24 +983,72 @@ bot.command("setfees", async (ctx) => {
   const id = Number(idText);
   const value = valueParts.join("").trim();
   if (!Number.isInteger(id) || id <= 0 || !value) {
-    return ctx.reply("Usage: /setfees <proposal_id> none|creator|wallet:bps,wallet:bps");
+    return ctx.reply("Usage: /setfees <proposal_id> none|creator|wallet:percent,wallet:percent");
   }
   const proposal = await getProposal(id);
   if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
   if (!(await canEditProposalSettings(ctx, proposal))) return ctx.reply(SETTINGS_REFUSED);
   if (proposal.launchpad !== "pumpfun") return ctx.reply("Fee sharing only applies to Pump.fun proposals.");
   if (settingsLocked(proposal)) return ctx.reply(settingsLocked(proposal)!);
-  let feeShares: string | undefined;
+  let feeShares: string;
   try {
     feeShares = normalizeFeeShareSetting(value);
   } catch (error) {
     return ctx.reply(formatError(error), telegramReplyOptions);
   }
   const updated = await updateProposalFeeShares(id, feeShares);
+  if (!updated) return ctx.reply(await settingsNotChanged(id));
   audit(ctx, "fee_shares_updated", id, { feeShares });
-  await announceSettingsChange(ctx, updated ?? proposal);
-  return ctx.reply(feeSettingsMessage(updated ?? proposal), telegramReplyOptions);
+  await announceSettingsChange(ctx, updated);
+  return ctx.reply(feeSettingsMessage(updated), telegramReplyOptions);
 });
+
+// Fee sharing is a second transaction after the launch, so a coin can be out without it.
+bot.command("retryfees", async (ctx) => {
+  const id = parseIdArg(ctx.message.text);
+  if (!id) return ctx.reply("Usage: /retryfees <proposal_id>");
+  const proposal = await getProposal(id);
+  if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
+  const launch = await findSuccessfulLaunch(id);
+  const actor = await actorFrom(ctx);
+  const launchedByThem = launch?.mode === "personal" && actor.userId !== undefined && launch.actorId === actor.userId;
+  if (!canManageIdea(actor, proposal) && !launchedByThem) return ctx.reply(ideaRefusal(proposal));
+  if (proposal.launchpad !== "pumpfun") return ctx.reply("Fee sharing only applies to Pump.fun coins.");
+  if (proposal.status !== "launched" || !launch) return ctx.reply(`Proposal #${id} hasn't launched, so there's nothing to set up yet.`);
+  if (config.DRY_RUN) return ctx.reply("Dry run is on, so nothing was sent.");
+  if (activeFeeRetries.has(id)) return ctx.reply("Already working on that one.");
+
+  activeFeeRetries.add(id);
+  inBackground(ctx, "fee_sharing_retry_failed", async () => {
+    try {
+      await retryFeeSharing(ctx, proposal, launch);
+    } finally {
+      activeFeeRetries.delete(id);
+    }
+  });
+});
+
+async function retryFeeSharing(ctx: Context, proposal: Proposal, launch: NonNullable<Awaited<ReturnType<typeof findSuccessfulLaunch>>>): Promise<void> {
+  let secretKey = config.PUMPFUN_SIGNER_PRIVATE_KEY ?? "";
+  if (launch.mode === "group") secretKey = (await exportPumpPortalWallet("group", launch.chatId ?? "")).secretKey;
+  if (launch.mode === "personal") secretKey = (await exportWalletSecretBase58("user", String(launch.actorId))).secretKey;
+  const address = solanaAddressOf(secretKey);
+  if (!address) throw new Error("The wallet that launched this coin isn't available.");
+  // Only the coin's creator can set up its fee sharing.
+  if (launch.payerAddress && launch.payerAddress !== address) throw new Error("The wallet that launched this coin has been replaced since.");
+
+  const result = await retryPumpFunFeeSharing(proposal, secretKey, launch.mint);
+  if (result.error) throw new Error(result.error);
+  audit(ctx, "fee_sharing_retried", proposal.id, { mint: launch.mint, signature: result.signature });
+  await ctx.reply(
+    result.alreadySet
+      ? `Fee sharing for #${proposal.id} is already set up on Pump.fun.`
+      : result.url
+        ? `&#9989; Fee sharing for #${proposal.id} is set up: <a href="${escapeAttr(result.url)}">transaction</a>.`
+        : `#${proposal.id} launched without fee sharing, so there's nothing to set up.`,
+    telegramReplyOptions
+  );
+}
 
 bot.command("launchcheck", async (ctx) => {
   if (!(await isBotAdmin(ctx))) return ctx.reply(ADMIN_ONLY);
@@ -1019,7 +1099,13 @@ bot.command("launchcheck", async (ctx) => {
     operatorLine(`Robinhood treasury wallet: <b>${
       config.ROBINHOOD_PLATFORM_FEE_ETH > 0 ? (config.ROBINHOOD_PLATFORM_TREASURY_WALLET ? "SET" : "MISSING") : "off"
     }</b>`),
-    `Max dev buy: <b>${config.MAX_DEV_BUY_SOL > 0 ? `${config.MAX_DEV_BUY_SOL} SOL` : "unlimited"}</b>`,
+    `Max dev buy: <b>${[
+      [config.MAX_DEV_BUY_SOL, "SOL"],
+      [config.MAX_DEV_BUY_ETH, "ETH"],
+      [config.MAX_DEV_BUY_HYPE, "HYPE"]
+    ]
+      .map(([amount, unit]) => (Number(amount) > 0 ? `${amount} ${unit}` : `${unit} unlimited`))
+      .join(", ")}</b>`,
     `Group daily launch limit: <b>${config.GROUP_DAILY_LAUNCH_LIMIT > 0 ? config.GROUP_DAILY_LAUNCH_LIMIT : "unlimited"}</b>`,
     `User daily launch limit: <b>${config.USER_DAILY_LAUNCH_LIMIT > 0 ? config.USER_DAILY_LAUNCH_LIMIT : "unlimited"}</b>`,
     operatorLine(`Rate limit: <b>${config.RATE_LIMIT_MAX_UPDATES} updates / ${Math.round(config.RATE_LIMIT_WINDOW_MS / 1000)}s</b>`),
@@ -1091,7 +1177,7 @@ bot.command("status", async (ctx) => {
       ? "None yet."
       : jobs
           .map((job) => {
-            const link = job.signature ? ` | <a href="https://solscan.io/tx/${escapeAttr(job.signature)}">tx</a>` : "";
+            const link = job.signature ? ` | <a href="${escapeAttr(explorerTxUrl(job.launchpad, job.signature))}">tx</a>` : "";
             const error = job.lastError ? ` | ${escapeHtml(job.lastError.slice(0, 90))}` : "";
             return `Job ${job.id} #${job.proposalId} ${escapeHtml(job.mode)}: <b>${escapeHtml(job.status)}</b> (${job.attempts})${link}${error}`;
           })
@@ -1102,7 +1188,7 @@ bot.command("status", async (ctx) => {
       ? "None yet."
       : attempts
           .map((attempt) => {
-            const suffix = attempt.signature ? ` | <a href="https://solscan.io/tx/${escapeAttr(attempt.signature)}">tx</a>` : "";
+            const suffix = attempt.signature ? ` | <a href="${escapeAttr(explorerTxUrl(attempt.launchpad, attempt.signature))}">tx</a>` : "";
             const error = attempt.error ? ` | ${escapeHtml(attempt.error.slice(0, 100))}` : "";
             return `#${attempt.proposalId} ${escapeHtml(attempt.mode)} ${escapeHtml(attempt.launchpad)}: <b>${escapeHtml(
               attempt.status
@@ -1329,14 +1415,29 @@ bot.action(/^confirm_launch:(api|group|personal):(\d+)$/, async (ctx) => {
     return;
   }
 
-  const job = await enqueueLaunchJob({
-    proposalId: proposal.id,
-    launchpad: proposal.launchpad,
-    mode,
-    chatId: String(ctx.chat.id),
-    actorId: ctx.from?.id,
-    actorUsername: ctx.from?.username
-  });
+  const cardDate = (ctx.callbackQuery.message as { date?: number } | undefined)?.date;
+  const queued = await enqueueLaunchJob(
+    {
+      proposalId: proposal.id,
+      launchpad: proposal.launchpad,
+      mode,
+      chatId: String(ctx.chat.id),
+      actorId: ctx.from?.id,
+      actorUsername: ctx.from?.username
+    },
+    cardDate ? new Date(cardDate * 1000) : undefined
+  );
+  if (!queued.queued) {
+    if (queued.reason === "active") {
+      await safeAnswerCallback(ctx, `A launch for #${id} is already ${queued.job.status} (job #${queued.job.id}).`);
+    } else if (queued.reason === "outdated_card") {
+      await safeAnswerCallback(ctx, `An earlier launch of #${id} may have gone through. Check it, then ask for a new spend card.`);
+    } else {
+      await safeAnswerCallback(ctx, `Proposal #${id} is ${queued.status ?? "gone"}.`);
+    }
+    return;
+  }
+  const { job } = queued;
   audit(ctx, "launch_job_queued", id, { jobId: job.id, mode });
   await safeAnswerCallback(ctx, `Queued job #${job.id}.`);
   // The card has done its job: Cancel can't stop this any more, so it shouldn't look like it can.
@@ -1353,9 +1454,13 @@ bot.action(/^cancel_launch:(\d+)$/, async (ctx) => {
   const proposal = await getProposal(Number(ctx.match[1]));
   if (!proposal) return safeAnswerCallback(ctx, "Proposal not found.");
   if (!canCancelConfirmation(await actorFrom(ctx), proposal)) return safeAnswerCallback(ctx, CANCEL_REFUSED);
+  // This card may not be the only one: someone can have confirmed on another.
+  const outcome = await cancelQueuedLaunch(proposal.id);
+  if (outcome === "running") return safeAnswerCallback(ctx, `#${proposal.id} is already launching, so it can't be cancelled.`);
+  if (outcome === "cancelled") audit(ctx, "launch_job_cancelled", proposal.id);
   await safeAnswerCallback(ctx, "Cancelled.");
   await ctx.editMessageReplyMarkup(undefined).catch(() => undefined);
-  await ctx.reply(`Launch #${proposal.id} cancelled.`);
+  await ctx.reply(outcome === "cancelled" ? `Launch #${proposal.id} was queued and has been cancelled.` : `Launch #${proposal.id} cancelled.`);
 });
 
 bot.action(/^cashback_toggle:(\d+)$/, async (ctx) => {
@@ -1363,11 +1468,13 @@ bot.action(/^cashback_toggle:(\d+)$/, async (ctx) => {
   if (!proposal) return safeAnswerCallback(ctx, "Proposal not found.");
   if (!(await canEditProposalSettings(ctx, proposal))) return safeAnswerCallback(ctx, SETTINGS_REFUSED);
   if (settingsLocked(proposal)) return safeAnswerCallback(ctx, settingsLocked(proposal)!);
-  const updated = await updateProposalCashback(proposal.id, !proposal.pumpfunCashback);
-  audit(ctx, "cashback_updated", proposal.id, { enabled: updated?.pumpfunCashback ?? !proposal.pumpfunCashback });
-  await announceSettingsChange(ctx, updated ?? proposal);
-  await safeAnswerCallback(ctx, updated?.pumpfunCashback ? "Cashback enabled." : "Cashback disabled.");
-  await ctx.reply(feeSettingsMessage(updated ?? proposal), telegramReplyOptions);
+  const enabled = !effectiveCashback(proposal);
+  const updated = await updateProposalCashback(proposal.id, enabled);
+  if (!updated) return safeAnswerCallback(ctx, await settingsNotChanged(proposal.id));
+  audit(ctx, "cashback_updated", proposal.id, { enabled });
+  await announceSettingsChange(ctx, updated);
+  await safeAnswerCallback(ctx, enabled ? "Cashback enabled." : "Cashback disabled.");
+  await ctx.reply(feeSettingsMessage(updated), telegramReplyOptions);
 });
 
 bot.action(/^fees_menu:(\d+)$/, async (ctx) => {
@@ -1382,7 +1489,7 @@ bot.action(/^fees_menu:(\d+)$/, async (ctx) => {
       inline_keyboard: [
         [
           {
-            text: proposal.pumpfunCashback ? "Cashback: On" : "Cashback: Off",
+            text: effectiveCashback(proposal) ? "Cashback: On" : "Cashback: Off",
             callback_data: `cashback_toggle:${proposal.id}`
           }
         ],
@@ -1424,17 +1531,18 @@ bot.action(/^fees_set:(\d+):(.+)$/, async (ctx) => {
   if (!proposal) return safeAnswerCallback(ctx, "Proposal not found.");
   if (!(await canEditProposalSettings(ctx, proposal))) return safeAnswerCallback(ctx, SETTINGS_REFUSED);
   if (settingsLocked(proposal)) return safeAnswerCallback(ctx, settingsLocked(proposal)!);
-  let feeShares: string | undefined;
+  let feeShares: string;
   try {
     feeShares = normalizeFeeShareSetting(ctx.match[2]);
   } catch (error) {
     return safeAnswerCallback(ctx, error instanceof Error ? error.message.slice(0, 190) : "That fee split isn't valid.");
   }
   const updated = await updateProposalFeeShares(proposal.id, feeShares);
-  audit(ctx, "fee_shares_updated", proposal.id, { feeShares: updated?.pumpfunFeeShares });
-  await announceSettingsChange(ctx, updated ?? proposal);
+  if (!updated) return safeAnswerCallback(ctx, await settingsNotChanged(proposal.id));
+  audit(ctx, "fee_shares_updated", proposal.id, { feeShares });
+  await announceSettingsChange(ctx, updated);
   await safeAnswerCallback(ctx, "Fee settings updated.");
-  await ctx.reply(feeSettingsMessage(updated ?? proposal), telegramReplyOptions);
+  await ctx.reply(feeSettingsMessage(updated), telegramReplyOptions);
 });
 
 bot.action(/^reject_prompt:(\d+)$/, async (ctx) => {
@@ -1472,16 +1580,16 @@ bot.action(/^reject_prompt:(\d+)$/, async (ctx) => {
       reply_markup: { force_reply: true, selective: true }
     }
   );
-  rejectionDrafts.set(key, { proposalId, promptMessageId: prompt.message_id });
+  rejectionDrafts.set(key, { proposalId, promptMessageId: prompt.message_id, createdAt: Date.now() });
 });
 
 bot.action(/^wizard:(.+)$/, async (ctx) => {
   const action = ctx.match[1];
   const key = draftKey(ctx);
-  const draft = key ? drafts.get(key) : undefined;
+  const draft = draftFor(key);
 
   if (!key || !draft) {
-    await ctx.answerCbQuery("Start with /idea.");
+    await safeAnswerCallback(ctx, DRAFT_GONE);
     return;
   }
 
@@ -1493,7 +1601,7 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
   }
 
   if (action === "cancel") {
-    drafts.delete(key);
+    dropDraft(key);
     await ctx.answerCbQuery("Cancelled.");
     await ctx.editMessageText("❌ <b>Draft cancelled.</b>", telegramReplyOptions);
     return;
@@ -1544,8 +1652,8 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
           : "Send any positive SOL amount for initial buy. Example: <code>0.2</code>",
         telegramReplyOptions
       );
-      draft.promptMessageId = prompt.message_id;
-      draft.messageIds.add(prompt.message_id);
+      draft.awaitingAmount = true;
+      expectReplyTo(draft, prompt.message_id);
       return;
     }
 
@@ -1561,8 +1669,7 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
     if (action === "pair_custom") {
       await ctx.answerCbQuery("Send the token address.");
       const prompt = await ctx.reply("Reply with the token address on Elysium. Example: <code>0x1234...abcd</code>", telegramReplyOptions);
-      draft.promptMessageId = prompt.message_id;
-      draft.messageIds.add(prompt.message_id);
+      expectReplyTo(draft, prompt.message_id);
       return;
     }
 
@@ -1607,8 +1714,7 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
     if (action === "fees_percent_custom") {
       await ctx.answerCbQuery("Reply with percent.");
       const prompt = await ctx.reply("Reply with a custom percent from 1 to 99. Example: <code>35</code>", telegramReplyOptions);
-      draft.promptMessageId = prompt.message_id;
-      draft.messageIds.add(prompt.message_id);
+      expectReplyTo(draft, prompt.message_id);
       return;
     }
 
@@ -1659,10 +1765,9 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
         }
       }
       const proposal = await createProposal(idea, ctx.from.id, ctx.from.username, String(ctx.chat?.id ?? ctx.from.id));
-      drafts.delete(key);
+      dropDraft(key);
       const customCa = customCaRequest(proposal);
       if (customCa) {
-        await createCustomCaOrder(proposal.id, String(ctx.chat?.id ?? ctx.from.id));
         pendingCustomCaOrders.set(proposal.id, { proposalId: proposal.id, ...customCa });
         audit(ctx, "custom_ca_ordered", proposal.id, { ...customCa, feeSol: proposal.customCaFeeSol });
       }
@@ -1695,53 +1800,8 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
 
 bot.catch((error, ctx) => {
   logError("bot_error", error, { chatId: ctx.chat?.id, fromId: ctx.from?.id, updateType: ctx.updateType });
-  void ctx.reply("Something went wrong. Check the bot logs.").catch((replyError) => logError("bot_error_reply_failed", replyError, { chatId: ctx.chat?.id }));
+  void ctx.reply("Something went wrong on the bot's side. Try again in a moment.").catch((replyError) => logError("bot_error_reply_failed", replyError, { chatId: ctx.chat?.id }));
 });
-
-async function runApiLaunch(ctx: Context, id: number): Promise<void> {
-  const proposal = await getProposal(id);
-  if (!proposal) return void (await ctx.reply(`Proposal #${id} not found.`));
-  if (proposal.status !== "approved") {
-    return void (await ctx.reply(`Proposal #${id} must be approved before API launch. Current status: ${proposal.status}.`));
-  }
-
-  await withLaunchLock(ctx, `proposal:${id}`, async () => {
-    if (!config.DRY_RUN) {
-      await assertApiLaunchReady(proposal);
-    }
-
-    const progressMessage = await ctx.reply(
-      config.DRY_RUN
-        ? `&#129514; <b>Running dry launch for #${id}...</b>`
-        : `&#9203; <b>Starting API launch for #${id}...</b>\nThis can take a moment while metadata uploads.`,
-      telegramReplyOptions
-    );
-
-    const attemptId = await createLaunchAttempt({
-      proposalId: proposal.id,
-      launchpad: proposal.launchpad,
-      mode: "api",
-      chatId: ctx.chat?.id === undefined ? undefined : String(ctx.chat.id),
-      actorId: ctx.from?.id
-    });
-    let result: LaunchResult;
-    try {
-      result = await launchProposal(proposal);
-      await finishLaunchAttempt(attemptId, {
-        status: result.dryRun ? "success" : "success",
-        signature: result.signature,
-        mint: result.mint
-      });
-    } catch (error) {
-      await finishLaunchAttempt(attemptId, { status: "failed", error: error instanceof Error ? error.message : String(error) });
-      throw error;
-    }
-    if (!result.dryRun) await markLaunched(id, result.signature);
-    audit(ctx, "launch_api", id, { signature: result.signature, mint: result.mint });
-    await safeDeleteMessage(ctx, progressMessage.message_id, "API launch progress");
-    await replyLaunchResult(ctx, result);
-  });
-}
 
 /** Work a handler shouldn't wait for. Whatever goes wrong is logged and told to the chat, never left to kill the process. */
 function inBackground(ctx: Context, label: string, work: () => Promise<unknown>): void {
@@ -1792,7 +1852,7 @@ async function reportInterruptedLaunchJobs(): Promise<void> {
         [
           `&#9888; <b>Launch job #${job.id} for #${job.proposalId} was interrupted by a restart.</b>`,
           "It may or may not have gone through, so the bot won't retry it on its own.",
-          "Check the wallet on Solscan first, and only launch again if nothing went out."
+          `Check the wallet on ${job.launchpad === "elysium" ? "the Elysium explorer" : explorerName(job.launchpad)} first, and only launch again if nothing went out.`
         ].join("\n"),
         telegramReplyOptions
       )
@@ -1800,14 +1860,9 @@ async function reportInterruptedLaunchJobs(): Promise<void> {
   }
 }
 
-function feeShareLabel(proposal: Proposal): string {
-  if (!proposal.pumpfunFeeShares) return "None";
-  return proposal.pumpfunFeeShares === "creator:10000" ? "Creator 100%" : proposal.pumpfunFeeShares;
-}
-
 function ideaSettingsLines(proposal: Proposal): string[] {
   if (proposal.launchpad !== "pumpfun") return [];
-  return [`Cashback: <b>${proposal.pumpfunCashback ? "On" : "Off"}</b>`, `Fee sharing: <b>${escapeHtml(feeShareLabel(proposal))}</b>`];
+  return [`Cashback: <b>${effectiveCashback(proposal) ? "On" : "Off"}</b>`, `Fee sharing: <b>${feeShareLabel(proposal)}</b>`];
 }
 
 /** An edit made from somewhere else, such as the creator's DM, still shows up where the admins are looking. */
@@ -1841,7 +1896,8 @@ async function confirmFromCommand(ctx: Context, mode: LaunchMode, id: number): P
   if (!proposal) return void (await ctx.reply(`Proposal #${id} not found.`));
   const refusal = launchRefusal(mode, await actorFrom(ctx), proposal, isGroupChat(ctx)) ?? spendCardRefusal(mode, proposal);
   if (refusal) return void (await ctx.reply(refusal));
-  await sendLaunchConfirmation(ctx, mode, id);
+  // Pricing an Elysium launch asks the chain a lot, and Telegraf reports a handler that takes 90 seconds as an error.
+  inBackground(ctx, "spend_card_failed", () => sendLaunchConfirmation(ctx, mode, id));
 }
 
 async function confirmFromButton(ctx: Context, mode: LaunchMode, id: number): Promise<void> {
@@ -1850,7 +1906,8 @@ async function confirmFromButton(ctx: Context, mode: LaunchMode, id: number): Pr
   const refusal = launchRefusal(mode, await actorFrom(ctx), proposal, isGroupChat(ctx)) ?? spendCardRefusal(mode, proposal);
   if (refusal) return void (await safeAnswerCallback(ctx, refusal));
   await safeAnswerCallback(ctx, "Confirm spend first.");
-  await sendLaunchConfirmation(ctx, mode, id);
+  // Pricing an Elysium launch asks the chain a lot, and Telegraf reports a handler that takes 90 seconds as an error.
+  inBackground(ctx, "spend_card_failed", () => sendLaunchConfirmation(ctx, mode, id));
 }
 
 /** Only offer a spend card for a launch that could go ahead: the confirm step and the live preflights refuse the rest. */
@@ -1861,9 +1918,20 @@ function spendCardRefusal(mode: LaunchMode, proposal: Proposal): string | undefi
   return undefined;
 }
 
+/** For the top of a spend card when an earlier launch of the idea may have gone through. Launching again stays possible. */
+async function earlierLaunchWarning(proposalId: number): Promise<string[]> {
+  const unknown = await latestUnknownLaunch(proposalId);
+  if (!unknown) return [];
+  const attempt = `&#9888; <b>An earlier launch of this idea (job #${unknown.id}) may have gone through.</b>`;
+  return [attempt, "Check the wallet first. Confirming launches it again: a second coin, and a second spend.", ""];
+}
+
 async function sendLaunchConfirmation(ctx: Context, mode: LaunchMode, id: number): Promise<void> {
   const proposal = await getProposal(id);
   if (!proposal) return void (await ctx.reply(`Proposal #${id} not found.`));
+  const active = await getActiveLaunchJob(id);
+  if (active) return void (await ctx.reply(`A launch for #${id} is already ${active.status} (job #${active.id}). Wait for it to finish.`));
+  const warning = await earlierLaunchWarning(id);
   if (proposal.launchpad === "elysium") {
     const planned = await planElysiumLaunch(proposal).then(
       (plan) => ({ plan, error: undefined }),
@@ -1875,6 +1943,7 @@ async function sendLaunchConfirmation(ctx: Context, mode: LaunchMode, id: number
       [
         `<b>Confirm Launch Spend #${proposal.id}</b>`,
         "",
+        ...warning,
         `<b>${escapeHtml(proposal.name)}</b> | <code>$${escapeHtml(proposal.symbol)}</code>`,
         `Mode: <b>${mode === "api" ? "API" : mode === "group" ? "Group Wallet" : "Personal Wallet"}</b>`,
         "Launchpad: <b>Elysium / Elysium Pairs</b>",
@@ -1912,6 +1981,7 @@ async function sendLaunchConfirmation(ctx: Context, mode: LaunchMode, id: number
       [
         `<b>Confirm Launch Spend #${proposal.id}</b>`,
         "",
+        ...warning,
         `<b>${escapeHtml(proposal.name)}</b> | <code>$${escapeHtml(proposal.symbol)}</code>`,
         `Mode: <b>${mode === "api" ? "API" : mode === "group" ? "Group Wallet" : "Personal Wallet"}</b>`,
         `Launchpad: <b>Robinhood Chain / ${robinhoodLaunchpadName()}</b>`,
@@ -1950,6 +2020,7 @@ async function sendLaunchConfirmation(ctx: Context, mode: LaunchMode, id: number
     [
       `<b>Confirm Launch Spend #${proposal.id}</b>`,
       "",
+      ...warning,
       `<b>${escapeHtml(proposal.name)}</b> | <code>$${escapeHtml(proposal.symbol)}</code>`,
       `Mode: <b>${mode === "api" ? "API" : mode === "group" ? "Group Wallet" : "Personal Wallet"}</b>`,
       `Launchpad: <b>${escapeHtml(proposal.launchpad)}</b>`,
@@ -1982,180 +2053,20 @@ async function sendLaunchConfirmation(ctx: Context, mode: LaunchMode, id: number
   );
 }
 
-async function runGroupLaunch(ctx: Context, id: number): Promise<void> {
-  if (ctx.chat?.type !== "group" && ctx.chat?.type !== "supergroup") {
-    await ctx.reply("Use group-wallet launch inside the Telegram group.");
-    return;
-  }
-  const chatId = ctx.chat.id;
-
-  const proposal = await getProposal(id);
-  if (!proposal) return void (await ctx.reply(`Proposal #${id} not found.`));
-  if (proposal.status !== "approved") {
-    return void (await ctx.reply(`Proposal #${id} must be approved before group wallet launch. Current status: ${proposal.status}.`));
-  }
-
-  await withLaunchLock(ctx, `proposal:${id}`, async () => {
-    const robinhoodWallet =
-      isEvmLaunchpad(proposal.launchpad) ? await getOrCreateRobinhoodWallet("group", String(chatId)) : undefined;
-    const wallet = isEvmLaunchpad(proposal.launchpad) ? undefined : await getPumpPortalApiKey("group", String(chatId));
-    const exportedWallet =
-      proposal.launchpad === "pumpfun" || proposal.launchpad === "bonk" || proposal.launchpad === "bags"
-        ? await exportPumpPortalWallet("group", String(chatId))
-        : undefined;
-    if (!config.DRY_RUN) {
-      await assertGroupLaunchReady(proposal, String(chatId), robinhoodWallet?.address ?? wallet!.address);
-    }
-
-    const progressMessage = await ctx.reply(
-      config.DRY_RUN
-        ? `&#129514; <b>Running dry group launch for #${id}...</b>`
-        : `&#9203; <b>Starting group-wallet launch for #${id}...</b>\nThis can take a moment while metadata uploads.`,
-      telegramReplyOptions
-    );
-
-    const attemptId = await createLaunchAttempt({
-      proposalId: proposal.id,
-      launchpad: proposal.launchpad,
-      mode: "group",
-      payerAddress: robinhoodWallet?.address ?? wallet?.address,
-      chatId: String(chatId),
-      actorId: ctx.from?.id
-    });
-    let result: LaunchResult;
-    try {
-      result = config.DRY_RUN
-        ? {
-            launchpad: proposal.launchpad,
-            dryRun: true,
-            message: `Dry run only. Would launch ${proposal.name} ($${proposal.symbol}) from group wallet ${
-              robinhoodWallet?.address ?? wallet?.address
-            }.`
-          }
-        : isEvmLaunchpad(proposal.launchpad)
-          ? await launchOnEvm(
-              proposal,
-              (await getRobinhoodWalletSecret("group", String(chatId))).privateKey,
-              robinhoodWallet?.address
-            )
-        : proposal.launchpad === "bags"
-          ? await launchWithBags(proposal, exportedWallet?.secretKey ?? "")
-          : proposal.launchpad === "bonk"
-            ? await launchWithPumpPortalApiKey(proposal, wallet!.apiKey)
-            : await launchWithPumpFunSdk(proposal, exportedWallet?.secretKey ?? "", wallet!.address);
-    } catch (error) {
-      await finishLaunchAttempt(attemptId, { status: "failed", error: error instanceof Error ? error.message : String(error) });
-      throw error;
-    }
-    if (!result.dryRun && proposal.launchpad === "bonk" && exportedWallet) {
-      const platformFee: PlatformFeeResult = await sendPlatformFeeIfEnabled(exportedWallet.secretKey, wallet!.address, customCaFeeSol(proposal)).catch(
-        (error): PlatformFeeResult => ({
-          error: error instanceof Error ? error.message : String(error)
-        })
-      );
-      result = {
-        ...result,
-        platformFeeSignature: platformFee.signature,
-        platformFeeUrl: platformFee.url,
-        platformFeeError: platformFee.error
-      };
-    }
-    if (!result.dryRun) await markLaunched(id, result.signature);
-    await finishLaunchAttempt(attemptId, { status: "success", signature: result.signature, mint: result.mint });
-    audit(ctx, "launch_group", id, { signature: result.signature, mint: result.mint, payerAddress: robinhoodWallet?.address ?? wallet?.address });
-    await safeDeleteMessage(ctx, progressMessage.message_id, "group launch progress");
-    await replyLaunchResult(ctx, result);
-  });
-}
-
-async function runPersonalLaunch(ctx: Context, id: number): Promise<void> {
-  if (!ctx.from) {
-    await ctx.reply("I could not identify you.");
-    return;
-  }
-
-  const proposal = await getProposal(id);
-  if (!proposal) return void (await ctx.reply(`Proposal #${id} not found.`));
-  if (proposal.status === "launched" || proposal.status === "rejected") {
-    return void (await ctx.reply(`Proposal #${id} is ${proposal.status}.`));
-  }
-  if (proposal.createdBy !== ctx.from.id && !(await isBotAdmin(ctx))) {
-    return void (await ctx.reply("You can only personal-launch your own proposal."));
-  }
-  if (proposal.launchpad !== "pumpfun" && !isEvmLaunchpad(proposal.launchpad)) {
-    return void (await ctx.reply("Personal launch currently supports Pump.fun, Robinhood Chain and Elysium only. Use group/API launch for Bonk."));
-  }
-
-  await withLaunchLock(ctx, `personal:${ctx.from.id}:${id}`, async () => {
-    const wallet =
-      isEvmLaunchpad(proposal.launchpad)
-        ? await getOrCreateRobinhoodWallet("user", String(ctx.from!.id))
-        : await getOrCreateWallet("user", String(ctx.from!.id));
-    if (!config.DRY_RUN) {
-      await assertPersonalLaunchReady(proposal, wallet.address);
-    }
-
-    const progressMessage = await ctx.reply(
-      config.DRY_RUN
-        ? `&#129514; <b>Running dry personal launch for #${id}...</b>`
-        : `&#9203; <b>Starting personal-wallet launch for #${id}...</b>\nThis can take a moment while metadata uploads.`,
-      telegramReplyOptions
-    );
-
-    const attemptId = await createLaunchAttempt({
-      proposalId: proposal.id,
-      launchpad: proposal.launchpad,
-      mode: "personal",
-      payerAddress: wallet.address,
-      chatId: ctx.chat?.id === undefined ? undefined : String(ctx.chat.id),
-      actorId: ctx.from!.id
-    });
-    let result: LaunchResult;
-    try {
-      result = config.DRY_RUN
-        ? {
-            launchpad: proposal.launchpad,
-            dryRun: true,
-            message: `Dry run only. Would launch ${proposal.name} ($${proposal.symbol}) from personal wallet ${wallet.address}.`
-          }
-        : isEvmLaunchpad(proposal.launchpad)
-          ? await launchOnEvm(
-              proposal,
-              (await getRobinhoodWalletSecret("user", String(ctx.from!.id))).privateKey,
-              wallet.address
-            )
-          : await launchWithPumpFunSdk(
-              proposal,
-              (await exportWalletSecretBase58("user", String(ctx.from!.id))).secretKey,
-              wallet.address
-            );
-      await finishLaunchAttempt(attemptId, { status: "success", signature: result.signature, mint: result.mint });
-    } catch (error) {
-      await finishLaunchAttempt(attemptId, { status: "failed", error: error instanceof Error ? error.message : String(error) });
-      throw error;
-    }
-
-    if (!result.dryRun) await markLaunched(id, result.signature);
-    audit(ctx, "launch_personal", id, { signature: result.signature, mint: result.mint, payerAddress: wallet.address });
-    await safeDeleteMessage(ctx, progressMessage.message_id, "personal launch progress");
-    await replyLaunchResult(ctx, result);
-  });
-}
-
-async function executeLaunchJob(job: {
-  id: number;
-  proposalId: number;
-  launchpad: string;
-  mode: LaunchMode;
-  chatId: string;
-  actorId?: number;
-}): Promise<void> {
-  const lockKey = job.mode === "personal" ? `personal:${job.actorId}:${job.proposalId}` : `proposal:${job.proposalId}`;
+async function executeLaunchJob(job: LaunchJob): Promise<void> {
+  const lockKey = `proposal:${job.proposalId}`;
   if (activeLaunches.has(lockKey)) {
-    await failLaunchJob(job.id, "Launch is already active; retrying shortly.", config.LAUNCH_RETRY_DELAY_MS, config.LAUNCH_JOB_MAX_ATTEMPTS);
+    await failLaunchJob(job.id, "Launch is already active; retrying shortly.", {
+      retryDelayMs: config.LAUNCH_RETRY_DELAY_MS,
+      maxAttempts: config.LAUNCH_JOB_MAX_ATTEMPTS
+    });
     return;
   }
 
+  // Tells a bot that starts later whether this launch still has someone working on it.
+  const heartbeat = setInterval(() => {
+    void touchLaunchJob(job.id).catch((error) => logError("launch_heartbeat_failed", error, { jobId: job.id }));
+  }, LAUNCH_HEARTBEAT_MS);
   activeLaunches.add(lockKey);
   let launched = false;
   try {
@@ -2172,7 +2083,6 @@ async function executeLaunchJob(job: {
           ? await getOrCreateRobinhoodWallet("group", job.chatId)
           : await getPumpPortalApiKey("group", job.chatId);
       payerAddress = wallet.address;
-      if (!config.DRY_RUN) await assertGroupLaunchReady(proposal, job.chatId, wallet.address);
     } else if (job.mode === "personal") {
       if (!job.actorId) throw new Error("Personal launch job is missing actor id.");
       const wallet =
@@ -2180,10 +2090,11 @@ async function executeLaunchJob(job: {
           ? await getOrCreateRobinhoodWallet("user", String(job.actorId))
           : await getOrCreateWallet("user", String(job.actorId));
       payerAddress = wallet.address;
-      if (!config.DRY_RUN) await assertPersonalLaunchReady(proposal, wallet.address);
-    } else if (!config.DRY_RUN) {
-      await assertApiLaunchReady(proposal);
+    } else {
+      // Bonk API launches spend PumpPortal's own wallet, whose address the bot doesn't know.
+      payerAddress = proposal.launchpad === "pumpfun" ? solanaAddressOf(config.PUMPFUN_SIGNER_PRIVATE_KEY) : undefined;
     }
+    if (!config.DRY_RUN) await assertLaunchReady(proposal, job, payerAddress);
 
     // Only a courtesy: a launch shouldn't wait on, or fail over, a message Telegram won't take right now.
     const progressMessage = await bot.telegram
@@ -2219,7 +2130,7 @@ async function executeLaunchJob(job: {
     await recordLaunch(job, proposal, result, attemptId, payerAddress);
     if (progressMessage) await bot.telegram.deleteMessage(job.chatId, progressMessage.message_id).catch(() => undefined);
     await bot.telegram
-      .sendMessage(job.chatId, launchMessage(result), {
+      .sendMessage(job.chatId, launchMessage(result, job.proposalId), {
         ...telegramReplyOptions,
         ...(launchKeyboard(result) ? { reply_markup: { inline_keyboard: launchKeyboard(result)! } } : {})
       })
@@ -2231,22 +2142,31 @@ async function executeLaunchJob(job: {
     }
     const message = userErrorText(error);
     const retryable = isRetryableLaunchJobError(error);
-    await failLaunchJob(job.id, message, config.LAUNCH_RETRY_DELAY_MS, retryable ? config.LAUNCH_JOB_MAX_ATTEMPTS : 0);
-    logError("launch_job_failed", error, { jobId: job.id, proposalId: job.proposalId, mode: job.mode, retryable });
+    // Without the database there's no telling whether it's queued again, so the message doesn't promise it.
+    const willRetry = await failLaunchJob(job.id, message, {
+      retryDelayMs: config.LAUNCH_RETRY_DELAY_MS,
+      maxAttempts: retryable ? config.LAUNCH_JOB_MAX_ATTEMPTS : 0,
+      outcomeUnknown: error instanceof LaunchSentError
+    }).catch((failError) => {
+      logError("launch_job_fail_not_recorded", failError, { jobId: job.id });
+      return false;
+    });
+    logError("launch_job_failed", error, { jobId: job.id, proposalId: job.proposalId, mode: job.mode, retryable, willRetry });
     await bot.telegram
       .sendMessage(
         job.chatId,
         error instanceof LaunchSentError
           ? launchUnconfirmedMessage(job.proposalId, error)
           : formatError(
-              retryable
-                ? `Launch job #${job.id} failed and will retry if attempts remain:\n${message}`
+              willRetry
+                ? `Launch job #${job.id} failed and will be tried again shortly:\n${message}`
                 : `Launch job #${job.id} failed and will not retry automatically:\n${message}`
             ),
         telegramReplyOptions
       )
       .catch((sendError) => logError("launch_failure_message_failed", sendError, { jobId: job.id }));
   } finally {
+    clearInterval(heartbeat);
     activeLaunches.delete(lockKey);
   }
 }
@@ -2365,145 +2285,130 @@ async function runQueuedLaunch(
   );
 }
 
-async function assertGroupLaunchReady(proposal: Proposal, groupId: string, walletAddress: string): Promise<void> {
-  const problems: string[] = [];
-  if (isEvmLaunchpad(proposal.launchpad)) {
-    await assertEvmLaunchReady(proposal, walletAddress, "group");
-    return;
-  }
+/** Everything that has to be right before a launch may spend. Throws with the whole list of what isn't. */
+async function assertLaunchReady(proposal: Proposal, job: LaunchJob, walletAddress: string | undefined): Promise<void> {
+  const checks = new LaunchChecks();
+  await checkDailyLimit(checks, job);
+  if (!proposal.image) checks.problem("proposal has no image");
+  if (proposal.launchpad !== "bonk" && proposal.launchpad !== "bags" && !config.PINATA_JWT) checks.problem("PINATA_JWT is missing");
 
-  const devBuySol = proposal.devBuySol ?? config.DEFAULT_DEV_BUY_SOL;
-  const priorityFeeSol = priorityFeeForLaunchpad(proposal.launchpad);
-  const platformFeeSol = platformFeeForProposal(proposal);
-  const requiredSol = devBuySol + priorityFeeSol + platformFeeSol + config.LOCAL_LAUNCH_MIN_SOL_BUFFER;
-
-  if (config.MAX_DEV_BUY_SOL > 0 && devBuySol > config.MAX_DEV_BUY_SOL) {
-    problems.push(`dev buy ${devBuySol} SOL exceeds MAX_DEV_BUY_SOL ${config.MAX_DEV_BUY_SOL} SOL`);
-  }
-  const groupLaunchesToday = config.GROUP_DAILY_LAUNCH_LIMIT > 0 ? await countSuccessfulLaunchesSince("chat", groupId, dayAgoIso()) : 0;
-  if (config.GROUP_DAILY_LAUNCH_LIMIT > 0 && groupLaunchesToday >= config.GROUP_DAILY_LAUNCH_LIMIT) {
-    problems.push(`group daily launch limit reached (${groupLaunchesToday}/${config.GROUP_DAILY_LAUNCH_LIMIT})`);
-  }
-  if (!proposal.image) problems.push("proposal has no image");
-  if (platformFeeSol > 0 && !config.PLATFORM_TREASURY_WALLET) problems.push("PLATFORM_TREASURY_WALLET is missing");
-  if (platformFeeSol > 0 && config.PLATFORM_TREASURY_WALLET && !isValidSolanaAddress(config.PLATFORM_TREASURY_WALLET)) {
-    problems.push("PLATFORM_TREASURY_WALLET is not a valid Solana wallet address");
-  }
-  if (proposal.launchpad === "bags" && !config.BAGS_API_KEY) problems.push("BAGS_API_KEY is missing");
-  if (proposal.launchpad === "bags" && config.BAGS_MINT_SUFFIX.trim()) {
-    problems.push("Bags vanity suffix is not supported by the current Bags SDK launch flow; set BAGS_MINT_SUFFIX=");
-  }
-  if (proposal.launchpad === "pumpfun" && !config.PINATA_JWT) problems.push("PINATA_JWT is missing");
-  const mintProblem = await mintReadinessProblem(proposal);
-  if (mintProblem) problems.push(mintProblem);
-
-  if (proposal.launchpad === "bonk") {
-    try {
-      await exportPumpPortalWallet("group", groupId);
-    } catch (error) {
-      problems.push(error instanceof Error ? error.message : "group wallet export failed");
-    }
-  }
-
-  try {
-    const balance = await getSolBalance(walletAddress);
-    if (balance < requiredSol) {
-      problems.push(
-        `group wallet has ${balance.toFixed(6)} SOL; needs at least ${requiredSol.toFixed(6)} SOL for dev buy, platform fee, fees, and rent`
-      );
-    }
-  } catch (error) {
-    console.warn(
-      `[preflight:${proposal.id}] could not read group wallet balance from RPC: ${
-        error instanceof Error ? error.message : String(error)
-      }`
-    );
-  }
+  if (proposal.launchpad === "elysium") await checkElysiumLaunch(checks, proposal, walletAddress ?? "");
+  else if (proposal.launchpad === "robinhood") await checkRobinhoodLaunch(checks, proposal, walletAddress ?? "");
+  else await checkSolanaLaunch(checks, proposal, job, walletAddress);
 
   if (proposal.image) {
     try {
       await testLaunchImageFetch(proposal);
     } catch (error) {
       if (isTransientNetworkError(error)) {
-        console.warn(
-          `[preflight:${proposal.id}] image fetch check skipped due network timeout: ${
-            error instanceof Error ? error.message : String(error)
-          }`
-        );
+        // Nothing is spent before the launch has fetched the image itself.
+        console.warn(`[preflight:${proposal.id}] image fetch check skipped after a timeout: ${errorTextOf(error)}`);
       } else {
-        problems.push(`image is not launch-ready: ${error instanceof Error ? error.message : String(error)}`);
+        checks.problem(`image is not launch-ready: ${errorTextOf(error)}`);
       }
     }
   }
+  checks.finish("Launch preflight failed");
+}
 
-  if (problems.length > 0) {
-    throw new Error(`Launch preflight failed:\n- ${problems.join("\n- ")}`);
+/** A group's launches count against the group, whichever wallet pays. A launch from a DM counts against who started it. */
+async function checkDailyLimit(checks: LaunchChecks, job: LaunchJob): Promise<void> {
+  const byGroup = job.mode === "group" || (job.mode === "api" && job.chatId.startsWith("-"));
+  const limit = byGroup ? config.GROUP_DAILY_LAUNCH_LIMIT : config.USER_DAILY_LAUNCH_LIMIT;
+  if (limit <= 0) return;
+  const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const launched = await countSuccessfulLaunchesSince(byGroup ? "chat" : "actor", byGroup ? job.chatId : job.actorId ?? 0, since);
+  if (launched >= limit) checks.problem(`${byGroup ? "group" : "personal"} daily launch limit reached (${launched}/${limit})`);
+}
+
+async function checkSolanaLaunch(checks: LaunchChecks, proposal: Proposal, job: LaunchJob, walletAddress: string | undefined): Promise<void> {
+  const devBuySol = proposal.devBuySol ?? config.DEFAULT_DEV_BUY_SOL;
+  const platformFeeSol = platformFeeForProposal(proposal);
+  const requiredSol = devBuySol + priorityFeeForLaunchpad(proposal.launchpad) + platformFeeSol + config.LOCAL_LAUNCH_MIN_SOL_BUFFER;
+
+  if (config.MAX_DEV_BUY_SOL > 0 && devBuySol > config.MAX_DEV_BUY_SOL) {
+    checks.problem(`dev buy ${devBuySol} SOL exceeds MAX_DEV_BUY_SOL ${config.MAX_DEV_BUY_SOL} SOL`);
+  }
+  if (platformFeeSol > 0 && !config.PLATFORM_TREASURY_WALLET) checks.problem("PLATFORM_TREASURY_WALLET is missing");
+  if (platformFeeSol > 0 && config.PLATFORM_TREASURY_WALLET && !isValidSolanaAddress(config.PLATFORM_TREASURY_WALLET)) {
+    checks.problem("PLATFORM_TREASURY_WALLET is not a valid Solana wallet address");
+  }
+
+  if (job.mode === "personal" && proposal.launchpad !== "pumpfun") checks.problem("personal launch currently supports Pump.fun only");
+  if (job.mode === "api") {
+    if (proposal.launchpad === "bags") {
+      checks.problem("Bags launches should use Launch Group so the encrypted group wallet signs the launch");
+    }
+    if (proposal.launchpad === "pumpfun" && !config.PUMPFUN_SIGNER_PRIVATE_KEY) checks.problem("PUMPFUN_SIGNER_PRIVATE_KEY is missing");
+    else if (proposal.launchpad === "pumpfun" && !walletAddress) checks.problem("PUMPFUN_SIGNER_PRIVATE_KEY is not a valid Solana key");
+    if (proposal.launchpad === "bonk" && !config.PUMPPORTAL_API_KEY) checks.problem("PUMPPORTAL_API_KEY is missing");
+    if (proposal.launchpad === "bonk" && platformFeeSol > 0) {
+      checks.problem("per-launch platform and custom CA fees require group-wallet launch for Bonk");
+    }
+  } else if (proposal.launchpad === "bags") {
+    if (!config.BAGS_API_KEY) checks.problem("BAGS_API_KEY is missing");
+    if (config.BAGS_MINT_SUFFIX.trim()) {
+      checks.problem("Bags vanity suffix is not supported by the current Bags SDK launch flow; set BAGS_MINT_SUFFIX=");
+    }
+  }
+  if (job.mode === "group" && proposal.launchpad === "bonk") {
+    await exportPumpPortalWallet("group", job.chatId).catch((error) => checks.problem(errorTextOf(error)));
+  }
+
+  const mintProblem = await mintReadinessProblem(proposal);
+  if (mintProblem) checks.problem(mintProblem);
+
+  if (!walletAddress) return;
+  try {
+    const balance = await getSolBalance(walletAddress);
+    if (balance < requiredSol) {
+      checks.problem(
+        `${job.mode === "api" ? "bot" : job.mode} wallet has ${balance.toFixed(6)} SOL; needs at least ${requiredSol.toFixed(6)} SOL for dev buy, platform fee, fees, and rent`
+      );
+    }
+  } catch (error) {
+    checks.couldNotCheck("the launch wallet's SOL balance", error);
   }
 }
 
-async function assertPersonalLaunchReady(proposal: Proposal, walletAddress: string): Promise<void> {
-  const problems: string[] = [];
-  if (isEvmLaunchpad(proposal.launchpad)) {
-    await assertEvmLaunchReady(proposal, walletAddress, "personal");
-    return;
+async function checkRobinhoodLaunch(checks: LaunchChecks, proposal: Proposal, walletAddress: string): Promise<void> {
+  const { devBuyEth, platformFeeEth, minimumEth } = await robinhoodLaunchCost(proposal);
+  if (config.MAX_DEV_BUY_ETH > 0 && devBuyEth > config.MAX_DEV_BUY_ETH) {
+    checks.problem(`initial buy ${devBuyEth} ETH is above this bot's limit of ${config.MAX_DEV_BUY_ETH} ETH`);
   }
-
-  const devBuySol = proposal.devBuySol ?? config.DEFAULT_DEV_BUY_SOL;
-  const priorityFeeSol = priorityFeeForLaunchpad(proposal.launchpad);
-  const platformFeeSol = platformFeeForProposal(proposal);
-  const requiredSol = devBuySol + priorityFeeSol + platformFeeSol + config.LOCAL_LAUNCH_MIN_SOL_BUFFER;
-
-  if (config.MAX_DEV_BUY_SOL > 0 && devBuySol > config.MAX_DEV_BUY_SOL) {
-    problems.push(`dev buy ${devBuySol} SOL exceeds MAX_DEV_BUY_SOL ${config.MAX_DEV_BUY_SOL} SOL`);
+  if (platformFeeEth > 0 && !config.ROBINHOOD_PLATFORM_TREASURY_WALLET) checks.problem("ROBINHOOD_PLATFORM_TREASURY_WALLET is missing");
+  if (
+    platformFeeEth > 0 &&
+    config.ROBINHOOD_PLATFORM_TREASURY_WALLET &&
+    !isValidEvmAddress(config.ROBINHOOD_PLATFORM_TREASURY_WALLET)
+  ) {
+    checks.problem("ROBINHOOD_PLATFORM_TREASURY_WALLET is not a valid EVM address");
   }
-  const personalLaunchesToday =
-    config.USER_DAILY_LAUNCH_LIMIT > 0 ? await countSuccessfulLaunchesSince("actor", proposal.createdBy, dayAgoIso()) : 0;
-  if (config.USER_DAILY_LAUNCH_LIMIT > 0 && personalLaunchesToday >= config.USER_DAILY_LAUNCH_LIMIT) {
-    problems.push(`personal daily launch limit reached (${personalLaunchesToday}/${config.USER_DAILY_LAUNCH_LIMIT})`);
-  }
-  if (proposal.launchpad !== "pumpfun") problems.push("personal launch currently supports Pump.fun only");
-  if (!proposal.image) problems.push("proposal has no image");
-  if (platformFeeSol > 0 && !config.PLATFORM_TREASURY_WALLET) problems.push("PLATFORM_TREASURY_WALLET is missing");
-  if (platformFeeSol > 0 && config.PLATFORM_TREASURY_WALLET && !isValidSolanaAddress(config.PLATFORM_TREASURY_WALLET)) {
-    problems.push("PLATFORM_TREASURY_WALLET is not a valid Solana wallet address");
-  }
-  if (!config.PINATA_JWT) problems.push("PINATA_JWT is missing");
-  const mintProblem = await mintReadinessProblem(proposal);
-  if (mintProblem) problems.push(mintProblem);
+  if (!isValidEvmAddress(walletAddress)) return checks.problem("the Robinhood launch wallet is not a valid EVM address");
 
   try {
-    const balance = await getSolBalance(walletAddress);
-    if (balance < requiredSol) {
-      problems.push(
-        `personal wallet has ${balance.toFixed(6)} SOL; needs at least ${requiredSol.toFixed(6)} SOL for dev buy, platform fee, fees, and rent`
+    const balance = await getEthBalance(walletAddress);
+    if (balance < minimumEth) {
+      checks.problem(
+        `Robinhood launch wallet has ${balance.toFixed(6)} ETH; needs roughly ${minimumEth.toFixed(6)} ETH for creation fee, dev buy, platform fee, and gas`
       );
     }
   } catch (error) {
-    console.warn(
-      `[preflight:${proposal.id}] could not read personal wallet balance from RPC: ${
-        error instanceof Error ? error.message : String(error)
-      }`
-    );
+    checks.couldNotCheck("the launch wallet's ETH balance", error);
   }
+}
 
-  if (proposal.image) {
-    try {
-      await testLaunchImageFetch(proposal);
-    } catch (error) {
-      if (isTransientNetworkError(error)) {
-        console.warn(
-          `[preflight:${proposal.id}] image fetch check skipped due network timeout: ${
-            error instanceof Error ? error.message : String(error)
-          }`
-        );
-      } else {
-        problems.push(`image is not launch-ready: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-  }
+function errorTextOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
 
-  if (problems.length > 0) {
-    throw new Error(`Personal launch preflight failed:\n- ${problems.join("\n- ")}`);
+/** The address of a base58 Solana key, or undefined if there's no usable key. */
+function solanaAddressOf(secretKeyBase58: string | undefined): string | undefined {
+  if (!secretKeyBase58) return undefined;
+  try {
+    return Keypair.fromSecretKey(bs58.decode(secretKeyBase58)).publicKey.toBase58();
+  } catch {
+    return undefined;
   }
 }
 
@@ -2529,135 +2434,6 @@ async function robinhoodLaunchCost(
   });
   const feeAndGasEth = launchFeeEth === undefined ? ROBINHOOD_FALLBACK_FEE_AND_GAS_ETH : launchFeeEth + ROBINHOOD_GAS_BUFFER_ETH;
   return { launchFeeEth, devBuyEth, platformFeeEth, minimumEth: devBuyEth + platformFeeEth + feeAndGasEth };
-}
-
-/** Preflight for launches from the EVM wallets: Robinhood Chain (Pons/Bags) or Elysium (Elysium Pairs). */
-async function assertEvmLaunchReady(proposal: Proposal, walletAddress: string, mode: "group" | "personal"): Promise<void> {
-  if (proposal.launchpad === "elysium") return assertElysiumLaunchReady(proposal, walletAddress, mode);
-  return assertRobinhoodLaunchReady(proposal, walletAddress, mode);
-}
-
-async function assertElysiumLaunchReady(proposal: Proposal, walletAddress: string, mode: "group" | "personal"): Promise<void> {
-  const problems: string[] = [];
-  if (!proposal.image) problems.push("proposal has no image");
-  if (!config.PINATA_JWT) problems.push("PINATA_JWT is missing");
-  for (const problem of await elysiumLaunchProblems(proposal, walletAddress)) problems.push(`${mode} wallet: ${problem}`);
-  if (proposal.image) {
-    try {
-      await testLaunchImageFetch(proposal);
-    } catch (error) {
-      if (isTransientNetworkError(error)) {
-        console.warn(`[preflight:${proposal.id}] image fetch check skipped due network timeout: ${error instanceof Error ? error.message : String(error)}`);
-      } else {
-        problems.push(`image is not launch-ready: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-  }
-  if (problems.length > 0) throw new Error(`Elysium launch preflight failed:\n- ${problems.join("\n- ")}`);
-}
-
-async function assertRobinhoodLaunchReady(proposal: Proposal, walletAddress: string, mode: "group" | "personal"): Promise<void> {
-  const problems: string[] = [];
-  const { platformFeeEth, minimumEth: estimatedMinimum } = await robinhoodLaunchCost(proposal);
-
-  if (!proposal.image) problems.push("proposal has no image");
-  if (!config.PINATA_JWT) problems.push("PINATA_JWT is missing");
-  if (!isValidEvmAddress(walletAddress)) problems.push(`${mode} Robinhood wallet is not a valid EVM address`);
-  if (platformFeeEth > 0 && !config.ROBINHOOD_PLATFORM_TREASURY_WALLET) {
-    problems.push("ROBINHOOD_PLATFORM_TREASURY_WALLET is missing");
-  }
-  if (
-    platformFeeEth > 0 &&
-    config.ROBINHOOD_PLATFORM_TREASURY_WALLET &&
-    !isValidEvmAddress(config.ROBINHOOD_PLATFORM_TREASURY_WALLET)
-  ) {
-    problems.push("ROBINHOOD_PLATFORM_TREASURY_WALLET is not a valid EVM address");
-  }
-
-  try {
-    const balance = await getEthBalance(walletAddress);
-    if (balance < estimatedMinimum) {
-      problems.push(
-        `${mode} Robinhood wallet has ${balance.toFixed(6)} ETH; needs roughly ${estimatedMinimum.toFixed(
-          6
-        )} ETH for creation fee, dev buy, platform fee, and gas`
-      );
-    }
-  } catch (error) {
-    console.warn(
-      `[preflight:${proposal.id}] could not read Robinhood wallet balance from RPC: ${
-        error instanceof Error ? error.message : String(error)
-      }`
-    );
-  }
-
-  if (proposal.image) {
-    try {
-      await testLaunchImageFetch(proposal);
-    } catch (error) {
-      if (isTransientNetworkError(error)) {
-        console.warn(
-          `[preflight:${proposal.id}] image fetch check skipped due network timeout: ${
-            error instanceof Error ? error.message : String(error)
-          }`
-        );
-      } else {
-        problems.push(`image is not launch-ready: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-  }
-
-  if (problems.length > 0) {
-    throw new Error(`Robinhood launch preflight failed:\n- ${problems.join("\n- ")}`);
-  }
-}
-
-async function assertApiLaunchReady(proposal: Proposal): Promise<void> {
-  const problems: string[] = [];
-  const devBuySol = proposal.devBuySol ?? config.DEFAULT_DEV_BUY_SOL;
-  const platformFeeSol = platformFeeForProposal(proposal);
-
-  if (config.MAX_DEV_BUY_SOL > 0 && devBuySol > config.MAX_DEV_BUY_SOL) {
-    problems.push(`dev buy ${devBuySol} SOL exceeds MAX_DEV_BUY_SOL ${config.MAX_DEV_BUY_SOL} SOL`);
-  }
-  if (proposal.launchpad === "bags") {
-    problems.push("Bags launches should use Launch Group so the encrypted group wallet signs the launch");
-  }
-  if (proposal.launchpad === "pumpfun" && !config.PUMPFUN_SIGNER_PRIVATE_KEY) {
-    problems.push("PUMPFUN_SIGNER_PRIVATE_KEY is missing");
-  }
-  if (proposal.launchpad === "bonk" && !config.PUMPPORTAL_API_KEY) problems.push("PUMPPORTAL_API_KEY is missing");
-  if (proposal.launchpad === "bonk" && platformFeeSol > 0) {
-    problems.push("per-launch platform and custom CA fees require group-wallet launch for Bonk");
-  }
-  if (platformFeeSol > 0 && !config.PLATFORM_TREASURY_WALLET) problems.push("PLATFORM_TREASURY_WALLET is missing");
-  if (platformFeeSol > 0 && config.PLATFORM_TREASURY_WALLET && !isValidSolanaAddress(config.PLATFORM_TREASURY_WALLET)) {
-    problems.push("PLATFORM_TREASURY_WALLET is not a valid Solana wallet address");
-  }
-  if (proposal.launchpad === "pumpfun" && !config.PINATA_JWT) problems.push("PINATA_JWT is missing");
-  if (!proposal.image) problems.push("proposal has no image");
-  const mintProblem = await mintReadinessProblem(proposal);
-  if (mintProblem) problems.push(mintProblem);
-
-  if (proposal.image) {
-    try {
-      await testLaunchImageFetch(proposal);
-    } catch (error) {
-      if (isTransientNetworkError(error)) {
-        console.warn(
-          `[preflight:${proposal.id}] image fetch check skipped due network timeout: ${
-            error instanceof Error ? error.message : String(error)
-          }`
-        );
-      } else {
-        problems.push(`image is not launch-ready: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-  }
-
-  if (problems.length > 0) {
-    throw new Error(`Launch preflight failed:\n- ${problems.join("\n- ")}`);
-  }
 }
 
 function mintSuffixForLaunchpad(launchpad: Launchpad): string {
@@ -2749,10 +2525,6 @@ async function loadPendingCustomCaOrders(): Promise<void> {
   }
 }
 
-function dayAgoIso(): string {
-  return new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-}
-
 function isValidSolanaAddress(address: string): boolean {
   try {
     new PublicKey(address);
@@ -2787,38 +2559,7 @@ function feeSplitFromPercent(wallet: string | undefined, percent: number): strin
   }
   const recipientBps = Math.round(percent * 100);
   const creatorBps = 10000 - recipientBps;
-  const split = normalizeFeeShareSetting(`${wallet}:${recipientBps},creator:${creatorBps}`);
-  if (!split) throw new Error("Custom fee split could not be created.");
-  return split;
-}
-
-function normalizeFeeShareSetting(value: string): string | undefined {
-  const normalized = value.trim();
-  const lower = normalized.toLowerCase();
-  if (lower === "none" || lower === "off" || lower === "no") return undefined;
-  if (lower === "creator" || lower === "creator:10000") return "creator:10000";
-
-  const total = normalized.split(",").reduce((sum, part) => {
-    const [wallet, rawShareText] = part.split(":");
-    if (wallet.trim().toLowerCase() !== "creator" && !isValidSolanaAddress(wallet.trim())) {
-      throw new Error("Custom fees must use real Solana wallet addresses, or creator.");
-    }
-    const rawShare = Number(rawShareText?.replace("%", ""));
-    if (!Number.isFinite(rawShare) || rawShare <= 0) throw new Error("Custom fees must be wallet:percent pairs.");
-    const bps = rawShare <= 100 ? Math.round(rawShare * 100) : rawShare;
-    if (!Number.isInteger(bps) || bps <= 0) throw new Error("Custom fees must be wallet:percent pairs.");
-    return sum + bps;
-  }, 0);
-  if (total !== 10000) throw new Error(`Fee share bps must total 10000. Current total: ${total}.`);
-  return normalized
-    .split(",")
-    .map((part) => {
-      const [wallet, rawShareText] = part.split(":");
-      const rawShare = Number(rawShareText?.replace("%", ""));
-      const bps = rawShare <= 100 ? Math.round(rawShare * 100) : rawShare;
-      return `${wallet.trim()}:${bps}`;
-    })
-    .join(",");
+  return normalizeFeeShareSetting(`${wallet}:${recipientBps},creator:${creatorBps}`);
 }
 
 async function canEditProposalSettings(ctx: Context, proposal: Proposal): Promise<boolean> {
@@ -2832,45 +2573,26 @@ function settingsLocked(proposal: Proposal): string | undefined {
   return undefined;
 }
 
-function feeSettingsMessage(proposal: Proposal, withButtons = false): string {
-  const fees = feeShareLabel(proposal);
+/** Why the database left the settings as they were: something changed since they were read. */
+async function settingsNotChanged(id: number): Promise<string> {
+  const proposal = await getProposal(id);
+  return (proposal && settingsLocked(proposal)) ?? SETTINGS_WAIT;
+}
 
+function feeSettingsMessage(proposal: Proposal, withButtons = false): string {
   return [
     `<b>Fee Settings #${proposal.id}</b>`,
     "",
     `<b>${escapeHtml(proposal.name)}</b> | <code>$${escapeHtml(proposal.symbol)}</code>`,
     `Launchpad: <b>${proposal.launchpad === "pumpfun" ? "Pump.fun" : proposal.launchpad}</b>`,
-    `&#127873; Cashback: <b>${proposal.pumpfunCashback ? "On" : "Off"}</b>`,
-    `&#129309; Fee Share: <b>${escapeHtml(fees)}</b>`,
+    `&#127873; Cashback: <b>${effectiveCashback(proposal) ? "On" : "Off"}</b>`,
+    `&#129309; Fee Share: <b>${feeShareLabel(proposal)}</b>`,
     "",
     withButtons
       ? "Use the buttons below to change launch fee settings."
       : `Change them with <code>/cashback ${proposal.id} on|off</code>, <code>/setfees ${proposal.id}</code> or the Fees button on the idea's card.`,
     "Fee sharing can lock Pump.fun reward distribution once configured."
   ].join("\n");
-}
-
-async function withLaunchLock(ctx: Context, key: string, run: () => Promise<void>): Promise<void> {
-  if (activeLaunches.has(key)) {
-    await ctx.reply("A launch for this proposal is already running. Please wait.");
-    return;
-  }
-
-  activeLaunches.add(key);
-  try {
-    await run();
-  } catch (error) {
-    await ctx.reply(formatError(error), telegramReplyOptions);
-  } finally {
-    activeLaunches.delete(key);
-  }
-}
-
-function runLaunchInBackground(ctx: Context, run: () => Promise<void>): void {
-  void run().catch((error) => {
-    logError("background_launch_failed", error, { chatId: ctx.chat?.id, fromId: ctx.from?.id });
-    void ctx.reply(formatError(error), telegramReplyOptions);
-  });
 }
 
 async function assertApprovalImageValid(proposal: Proposal): Promise<void> {
@@ -2956,13 +2678,14 @@ function assertLaunchpadOn(launchpad: Launchpad | undefined): void {
 }
 
 function parseIdeaCommandShortcut(text: string): Partial<CoinIdeaInput> {
-  const [, rawLaunchpad, ...rest] = text.trim().split(/\s+/);
+  const words = text.trim().split(/\s+/).slice(1);
   const data: Partial<CoinIdeaInput> = {};
 
-  const launchpad = rawLaunchpad?.toLowerCase();
-  if (launchpad === "pumpfun" || launchpad === "bonk" || launchpad === "bags" || launchpad === "robinhood" || launchpad === "elysium") {
-    data.launchpad = launchpad;
-  }
+  // Without a launchpad in front, every word belongs to the name and ticker, and the wizard asks for the launchpad.
+  const launchpad = words[0]?.toLowerCase();
+  const named = launchpad === "pumpfun" || launchpad === "bonk" || launchpad === "bags" || launchpad === "robinhood" || launchpad === "elysium";
+  if (named) data.launchpad = launchpad;
+  const rest = named ? words.slice(1) : words;
   assertLaunchpadOn(data.launchpad);
 
   // The same checks as the wizard's own name and ticker steps: a draft can't change them later.
@@ -2989,7 +2712,8 @@ async function startWizard(ctx: Context, data: Partial<CoinIdeaInput> = {}): Pro
     data,
     step: "launchpad",
     messageIds: new Set(),
-    inGroup: ctx.chat?.type === "group" || ctx.chat?.type === "supergroup"
+    inGroup: ctx.chat?.type === "group" || ctx.chat?.type === "supergroup",
+    touchedAt: Date.now()
   };
   drafts.set(key, draft);
   await advanceWizard(ctx, draft);
@@ -3031,7 +2755,7 @@ async function applyWizardText(ctx: Context, draft: Draft, value: string): Promi
     if (!/^(w?hype|usdc|0x[0-9a-fA-F]{40})$/i.test(pair)) throw new Error("Send HYPE, USDC or a token address (0x...).");
     draft.data.pairAsset = /^0x/i.test(pair) ? pair : pair.toUpperCase();
   } else if (draft.step === "rewards") {
-    const percent = Number(value.replace("%", "").trim());
+    const percent = parseDecimalAmount(value.replace("%", "")) ?? -1;
     if (![0, 1, 3].includes(percent)) throw new Error("Holder rewards must be 0%, 1% or 3%.");
     draft.data.holderRewardBps = percent * 100;
   } else if (draft.step === "feeShares") {
@@ -3040,7 +2764,7 @@ async function applyWizardText(ctx: Context, draft: Draft, value: string): Promi
     assertSolanaAddress(value, "fee recipient wallet");
     draft.customFeeWallet = value.trim();
   } else if (draft.step === "feeSharePercent") {
-    const percent = Number(value.replace("%", ""));
+    const percent = parseDecimalAmount(value.replace("%", "")) ?? NaN;
     draft.data.pumpfunFeeShares = feeSplitFromPercent(draft.customFeeWallet, percent);
   } else if (draft.step === "customCaText") {
     const position = draft.customCaPosition ?? "end";
@@ -3061,14 +2785,14 @@ async function applyWizardText(ctx: Context, draft: Draft, value: string): Promi
 
 /** A wizard initial-buy amount. EVM launches may skip the buy with 0; Solana launches need a positive amount. */
 function parseInitialBuy(value: string, launchpad: Launchpad | undefined): number {
-  const amount = Number(value.trim());
+  const amount = parseDecimalAmount(value);
   if (isEvmLaunchpad(launchpad)) {
-    if (value.trim() === "" || !Number.isFinite(amount) || amount < 0 || amount > 50) {
+    if (amount === undefined || amount > 50) {
       throw new Error(`Send a valid ${evmNativeSymbol(launchpad)} amount, like 0.01, or 0 for no initial buy.`);
     }
     return amount;
   }
-  if (!Number.isFinite(amount) || amount <= 0 || amount > 5) throw new Error("Send a valid SOL amount, like 0.01.");
+  if (amount === undefined || amount <= 0 || amount > 5) throw new Error("Send a valid SOL amount, like 0.01.");
   return amount;
 }
 
@@ -3099,6 +2823,8 @@ async function advanceWizard(ctx: Context, draft: Draft, edit = false): Promise<
     if (!editInPlace) await safeDeleteMessage(ctx, previousPromptMessageId, "previous wizard prompt");
     draft.promptMessageId = await sendWizardMessage(ctx, question.text, question.keyboard, question.forceReply, editInPlace);
     if (draft.promptMessageId !== undefined) draft.messageIds.add(draft.promptMessageId);
+    draft.awaitingAmount = false;
+    storeDraft(draft);
   } catch (error) {
     // The next question never arrived, so the last one's buttons have to keep working.
     draft.step = previousStep;
@@ -3179,7 +2905,7 @@ function wizardQuestion(step: DraftStep, draft?: Draft): {
 } {
   if (step === "launchpad") {
     return {
-      text: wizardQuestionMessage("Step 1/8: Choose Launchpad", "Where should this idea launch?"),
+      text: wizardQuestionMessage("Choose Launchpad", "Where should this idea launch?"),
       keyboard: [
         [
           { text: "⚪ Pump.fun", callback_data: "wizard:launchpad:pumpfun" },
@@ -3323,7 +3049,19 @@ function wizardQuestion(step: DraftStep, draft?: Draft): {
     ]
   };
 
-  const titles: Partial<Record<DraftStep, string>> = {
+  const titles: Record<Exclude<DraftStep, "launchpad" | "preview">, string> = {
+    name: "Coin Name",
+    symbol: "Ticker",
+    description: "Description",
+    website: "Website (optional)",
+    telegram: "Telegram (optional)",
+    twitter: "X (optional)",
+    image: "Image",
+    devBuy: "Initial Buy",
+    cashback: "Cashback",
+    feeShares: "Creator Fee Sharing",
+    feeShareWallet: "Fee Recipient",
+    feeSharePercent: "Recipient's Share",
     pair: "Pair With",
     rewards: "Holder Rewards",
     customCa: "Custom CA (optional)",
@@ -3331,7 +3069,7 @@ function wizardQuestion(step: DraftStep, draft?: Draft): {
   };
 
   return {
-    text: wizardQuestionMessage(titles[step] ?? `Step: ${step}`, questions[step]),
+    text: wizardQuestionMessage(titles[step], questions[step]),
     keyboard: keyboards[step],
     forceReply:
       step === "name" ||
@@ -3389,9 +3127,99 @@ function draftKey(ctx: Context): string | undefined {
   return `${ctx.chat.id}:${ctx.from.id}`;
 }
 
-function isWizardReply(ctx: Context, draft: Draft): boolean {
+/** The draft this person has in progress in this chat, unless it's been left for a day. */
+function draftFor(key: string | undefined): Draft | undefined {
+  const draft = key ? drafts.get(key) : undefined;
+  if (!key || !draft) return undefined;
+  if (Date.now() - draft.touchedAt <= DRAFT_TTL_MS) return draft;
+  dropDraft(key);
+  return undefined;
+}
+
+function rejectionDraftFor(key: string): RejectionDraft | undefined {
+  const draft = rejectionDrafts.get(key);
+  // Left for an hour, the next thing they write isn't meant as the reason any more.
+  if (draft && Date.now() - draft.createdAt > REJECTION_TTL_MS) {
+    rejectionDrafts.delete(key);
+    return undefined;
+  }
+  return draft;
+}
+
+function dropDraft(key: string): boolean {
+  const existed = drafts.delete(key);
+  if (existed) queueDraftWrite(() => deleteWizardDraft(key));
+  return existed;
+}
+
+/** Keeps a draft in the database too, so a restart doesn't lose it. The wizard itself only ever reads memory. */
+function storeDraft(draft: Draft): void {
+  draft.touchedAt = Date.now();
+  const key = [...drafts].find(([, value]) => value === draft)?.[0];
+  if (!key) return;
+  const { handlingPress: _busy, messageIds, ...rest } = draft;
+  const saved = { ...rest, messageIds: [...messageIds] };
+  queueDraftWrite(() => saveWizardDraft(key, saved));
+}
+
+/** One at a time and in order, so an older version of a draft can't land on top of a newer one. */
+let draftWrites: Promise<void> = Promise.resolve();
+function queueDraftWrite(write: () => Promise<void>): void {
+  draftWrites = draftWrites.then(write).catch((error) => logError("wizard_draft_save_failed", error));
+}
+
+async function restoreDrafts(): Promise<void> {
+  for (const { key, data, touchedAt } of await loadWizardDrafts(DRAFT_TTL_MS)) {
+    if (drafts.has(key)) continue;
+    const saved = data as Omit<Draft, "messageIds"> & { messageIds: number[] };
+    drafts.set(key, { ...saved, messageIds: new Set(saved.messageIds), touchedAt: touchedAt.getTime() });
+  }
+}
+
+/** Handles one answer to the draft's question. Updates arrive side by side, so a second one meanwhile has to wait its turn. */
+async function answerDraft(ctx: Context, draft: Draft, work: () => Promise<void>): Promise<boolean> {
+  if (draft.handlingPress) {
+    await ctx.reply("Still working on your last answer. Send that again in a moment.");
+    return false;
+  }
+  draft.handlingPress = true;
+  try {
+    await work();
+    return true;
+  } catch (error) {
+    await ctx.reply(formatError(error), telegramReplyOptions);
+    return false;
+  } finally {
+    draft.handlingPress = false;
+  }
+}
+
+async function answerWithImage(ctx: Context, draft: Draft, messageId: number, fileId: string, problem: string | undefined): Promise<void> {
+  if (problem) {
+    await ctx.reply(
+      ["&#9888; <b>Image rejected</b>", "", escapeHtml(problem), "", "Upload a new image that matches the launch requirements."].join("\n"),
+      telegramReplyOptions
+    );
+    return;
+  }
+  const answered = await answerDraft(ctx, draft, async () => {
+    draft.data.image = `telegram:${fileId}`;
+    await advanceWizard(ctx, draft);
+  });
+  if (answered) await safeDeleteWizardInput(ctx, messageId);
+}
+
+/** The bot asked for something typed: the answer is a reply to this message. */
+function expectReplyTo(draft: Draft, messageId: number): void {
+  draft.promptMessageId = messageId;
+  draft.messageIds.add(messageId);
+  storeDraft(draft);
+}
+
+function isWizardReply(ctx: Context, draft: Draft, text = ""): boolean {
   if (ctx.chat?.type === "private") return true;
-  if (draft.step === "devBuy") return true;
+  // After tapping Custom, people just type the amount.
+  if (draft.step === "devBuy" && draft.awaitingAmount && parseDecimalAmount(text) !== undefined) return true;
   if (!("message" in ctx.update)) return false;
   const message = ctx.update.message as { reply_to_message?: { message_id?: number } };
   const replyTo = message.reply_to_message;
@@ -3464,7 +3292,7 @@ function walletMessage(title: string, wallet: WalletView): string {
       : wallet.balanceSol === undefined
         ? wallet.balanceError
           ? `Balance: unavailable right now (${escapeHtml(wallet.balanceError)})`
-          : `Balance: use <code>/groupbalance</code> to refresh`
+          : `Balance: use <code>${wallet.scope === "user" ? "/mybalance" : "/groupbalance"}</code> to refresh`
         : `Balance: <b>${wallet.balanceSol.toFixed(6)} SOL</b>`;
   // A wallet the bot can't decrypt can't launch, claim or be exported, so it mustn't invite deposits.
   const fundingText = wallet.keyError
@@ -3546,14 +3374,6 @@ function userErrorText(error: unknown): string {
   if (!(error instanceof Error)) return String(error);
   const summary = (error as { shortMessage?: string }).shortMessage;
   return summary ? summary.trim() : error.message;
-}
-
-async function replyLaunchResult(ctx: Context, result: LaunchResult): Promise<void> {
-  const keyboard = launchKeyboard(result);
-  await ctx.reply(launchMessage(result), {
-    ...telegramReplyOptions,
-    ...(keyboard ? { reply_markup: { inline_keyboard: keyboard } } : {})
-  });
 }
 
 /** Each chain's wallet with its key, or with the reason the key couldn't be decrypted. */
@@ -3667,12 +3487,19 @@ async function canExportGroupWallet(userId: number, groupId: string): Promise<bo
  * that became a supergroup is listed once, by its new id, which is where Telegram can still say who owns it.
  */
 async function exportableGroups(userId: number): Promise<Array<{ id: string; label: string }>> {
+  const groupIds = await listGroupWalletChatIds();
   const groups: Array<{ id: string; label: string }> = [];
-  for (const groupId of await listGroupWalletChatIds()) {
-    if (!(await canExportGroupWallet(userId, groupId))) continue;
-    const chat = await bot.telegram.getChat(groupId).catch(() => undefined);
-    const title = chat && "title" in chat ? chat.title : undefined;
-    groups.push({ id: groupId, label: title ? `${title} (${groupId})` : groupId });
+  // Telegram has to be asked about each group. Ten at a time keeps that quick without tripping its limits.
+  for (let start = 0; start < groupIds.length; start += 10) {
+    const found = await Promise.all(
+      groupIds.slice(start, start + 10).map(async (groupId) => {
+        if (!(await canExportGroupWallet(userId, groupId))) return undefined;
+        const chat = await bot.telegram.getChat(groupId).catch(() => undefined);
+        const title = chat && "title" in chat ? chat.title : undefined;
+        return { id: groupId, label: title ? `${title} (${groupId})` : groupId };
+      })
+    );
+    groups.push(...found.filter((group) => group !== undefined));
   }
   return groups;
 }
@@ -3905,21 +3732,23 @@ function audit(ctx: Context, action: string, proposalId?: number, details?: unkn
   logInfo("audit", { action, proposalId, actorId: ctx.from?.id, chatId: ctx.chat?.id, details });
 }
 
-function isRateLimited(chatId: string, fromId: string): boolean {
+/** Whether to ignore this update: "first" for the first one over the limit, "again" for the rest, undefined to go ahead. */
+function rateLimit(chatId: string, fromId: string): "first" | "again" | undefined {
   const now = Date.now();
   const key = `${chatId}:${fromId}`;
   const bucket = rateBuckets.get(key);
   if (!bucket || bucket.resetAt <= now) {
+    if (rateBuckets.size >= 1_000) {
+      for (const [oldKey, old] of rateBuckets) if (old.resetAt <= now) rateBuckets.delete(oldKey);
+    }
     rateBuckets.set(key, { count: 1, resetAt: now + config.RATE_LIMIT_WINDOW_MS });
-    return false;
+    return undefined;
   }
 
   bucket.count += 1;
-  if (bucket.count > config.RATE_LIMIT_MAX_UPDATES) {
-    logInfo("rate_limited", { chatId, fromId, count: bucket.count });
-    return true;
-  }
-  return false;
+  if (bucket.count <= config.RATE_LIMIT_MAX_UPDATES) return undefined;
+  logInfo("rate_limited", { chatId, fromId, count: bucket.count });
+  return bucket.count === config.RATE_LIMIT_MAX_UPDATES + 1 ? "first" : "again";
 }
 
 function startHealthServer(): void {
@@ -3971,6 +3800,10 @@ async function startBot(): Promise<void> {
   // Resume jobs queued before a restart; the worker schedules its own wakeups from here.
   void launchJobWorker.run();
   await loadPendingCustomCaOrders();
+  await restoreDrafts().catch((error) => logError("wizard_drafts_load_failed", error));
+  // A mint is only given up on half an hour after it was reserved, so look again once that has passed.
+  recoverMints();
+  setTimeout(recoverMints, 35 * 60_000).unref();
   // Pick up orders the outgoing instance took while a deploy overlapped this one.
   setTimeout(
     () => void loadPendingCustomCaOrders().catch((error) => logError("custom_ca_orders_load_failed", error)),
@@ -3979,15 +3812,34 @@ async function startBot(): Promise<void> {
   await launchBotWithRetry();
 }
 
+function recoverMints(): void {
+  void recoverAbandonedMints()
+    .then((count) => count > 0 && logInfo("vanity_mints_recovered", { count }))
+    .catch((error) => logError("vanity_mint_recovery_failed", error));
+}
+
+/** Something is moving money and still has to record how it ended. */
+function spendingNow(): boolean {
+  return launchJobWorker.isBusy() || activeFeeClaims.size > 0 || activeFeeRetries.size > 0 || dexPaymentsInFlight() > 0;
+}
+
 async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   shuttingDown = true;
-  bot.stop(signal);
-  // A deploy shouldn't cut a launch in half: let it finish and record itself. Render allows about 30 seconds.
+  try {
+    bot.stop(signal);
+  } catch {
+    // Polling never started.
+  }
+  // A deploy shouldn't cut a launch, claim or payment in half: let it finish and record itself. Render allows about 30 seconds.
   const deadline = Date.now() + 25_000;
-  while (launchJobWorker.isBusy() && Date.now() < deadline) {
+  while (spendingNow() && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  await closeDatabase();
+  const atMost = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  await Promise.race([draftWrites, atMost(1_000)]);
+  await Promise.race([closeDatabase().catch((error) => logError("database_close_failed", error)), atMost(2_000)]);
+  // Timers and open connections would keep the process around until it's killed.
+  process.exit(0);
 }
 
 async function launchBotWithRetry(): Promise<void> {
@@ -4041,6 +3893,7 @@ async function setupBotCommands(): Promise<void> {
     { command: "feesettings", description: "Show proposal fee settings" },
     { command: "cashback", description: "Set Pump.fun cashback on/off" },
     { command: "setfees", description: "Set Pump.fun fee sharing" },
+    { command: "retryfees", description: "Set up fee sharing again after a launch" },
     { command: "exportgroupwallet", description: "DM: export a group's wallets (group owner)" },
     { command: "exportmywallet", description: "DM: export your personal wallets" },
     { command: "launchcheck", description: "Check launch readiness" },

@@ -99,13 +99,26 @@ function readJpegDimensions(bytes: Uint8Array): { width: number; height: number 
   if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return undefined;
 
   let offset = 2;
-  while (offset < bytes.length) {
+  while (offset + 3 < bytes.length) {
     if (bytes[offset] !== 0xff) return undefined;
     const marker = bytes[offset + 1];
+    // Any number of 0xff bytes may come before a marker.
+    if (marker === 0xff) {
+      offset += 1;
+      continue;
+    }
+    // These markers stand alone, with no length after them.
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+      offset += 2;
+      continue;
+    }
+    // The picture starts, or ends, without its size having come up.
+    if (marker === 0xd9 || marker === 0xda) return undefined;
     const length = readU16be(bytes, offset + 2);
     if (length < 2) return undefined;
 
     if (isJpegSofMarker(marker)) {
+      if (offset + 8 >= bytes.length) return undefined;
       return {
         height: readU16be(bytes, offset + 5),
         width: readU16be(bytes, offset + 7)

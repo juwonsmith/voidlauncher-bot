@@ -633,7 +633,7 @@ await scenario("anonymous admins and people posting as a channel", async () => {
 await scenario("buttons sent without the message they belong to", async () => {
   let mark = calls.length;
   const noDraft = await press(U.member, GROUP_A, "wizard:cancel", { forged: true });
-  check("a wizard button with no draft behind it is refused", noDraft === "Start with /idea.", noDraft);
+  check("a wizard button with no draft behind it is refused", noDraft === "No draft in progress. Start with /idea.", noDraft);
   check("...and edits nothing", editsAfter(mark).length === 0, editsAfter(mark).length);
 
   const question = await waitFor(sendText(U.member, U.member, "/idea"), messageTo(U.member), "the wizard's first question");

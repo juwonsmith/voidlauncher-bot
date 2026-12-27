@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import path from "node:path";
 import dotenv from "dotenv";
 import pg from "pg";
@@ -39,6 +40,9 @@ if (process.env.SKIP_VANITY_BUILD === "true") {
 
 async function startWorker() {
   const usePostgres = Boolean(process.env.DATABASE_URL);
+  if (usePostgres && !process.env.WALLET_ENCRYPTION_KEY) {
+    console.warn("WALLET_ENCRYPTION_KEY isn't set here, so these mints are stored unencrypted. Set it to the bot's own key.");
+  }
   if (usePostgres) {
     postgres = new Pool({
       connectionString: process.env.DATABASE_URL
@@ -68,7 +72,10 @@ async function startWorker() {
       buffer += chunk;
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() ?? "";
-      for (const line of lines) void processWorkerLine(line);
+      for (const line of lines) {
+        // A mint that couldn't be stored is lost, but the next one may go in fine.
+        void processWorkerLine(line).catch((error) => console.error(`Could not store a mint: ${error instanceof Error ? error.message : error}`));
+      }
     });
   }
 
@@ -94,7 +101,7 @@ async function processWorkerLine(line) {
   await postgres.query(
     `INSERT INTO vanity_mints (suffix, address, secret_key_base58, status, created_at)
      VALUES ($1, $2, $3, 'available', NOW()) ON CONFLICT (address) DO NOTHING`,
-    [suffix, address, secretKey]
+    [suffix, address, encryptSecret(secretKey)]
   );
   const available = await countAvailable();
   console.log(`Stored vanity mint ${address} (${available}/${poolSize()} ready)`);
@@ -102,6 +109,21 @@ async function processWorkerLine(line) {
     stopping = true;
     child.kill();
   }
+}
+
+/**
+ * Encrypted like the wallets, with the bot's WALLET_ENCRYPTION_KEY, so the database alone can't be used to create these
+ * coins first. The bot reads both kinds. The key here has to be the bot's own.
+ */
+function encryptSecret(secret) {
+  const raw = (process.env.WALLET_ENCRYPTION_KEY ?? "").trim();
+  if (!raw) return secret;
+  const key = /^[a-f0-9]{64}$/i.test(raw) ? Buffer.from(raw, "hex") : Buffer.from(raw, "base64");
+  if (key.length !== 32) throw new Error("WALLET_ENCRYPTION_KEY must decode to exactly 32 bytes.");
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(secret, "utf8"), cipher.final()]);
+  return [iv, cipher.getAuthTag(), encrypted].map((part) => part.toString("base64")).join(".");
 }
 
 async function ensurePostgresVanitySchema() {

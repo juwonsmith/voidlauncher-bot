@@ -3,6 +3,8 @@ import { config } from "../config.js";
 import { validateImageFile } from "../imageValidation.js";
 import type { Proposal } from "../types.js";
 
+const UPLOAD_TIMEOUT_MS = 60_000;
+
 interface PinataResponse {
   data?: {
     cid?: string;
@@ -65,7 +67,8 @@ async function uploadBlobToPinata(file: File): Promise<string> {
     fetch("https://uploads.pinata.cloud/v3/files", {
       method: "POST",
       headers: { Authorization: `Bearer ${config.PINATA_JWT}` },
-      body: formData
+      body: formData,
+      signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS)
     })
   );
 

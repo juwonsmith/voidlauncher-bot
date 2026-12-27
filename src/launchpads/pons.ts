@@ -7,13 +7,13 @@ import {
   formatEther,
   getAddress,
   parseAbi,
-  parseEther,
   parseEventLogs,
   zeroAddress,
   type Log,
   type PrivateKeyAccount
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { parseDecimalEther } from "../amounts.js";
 import { config } from "../config.js";
 import type { LaunchResult, Proposal } from "../types.js";
 import { sendEvmLaunch } from "./evmLaunch.js";
@@ -106,7 +106,7 @@ export async function preparePonsLaunch(
     // Pons derives the token address from this salt (CREATE2); reusing one with the same terms reverts.
     salt: `0x${crypto.randomBytes(32).toString("hex")}` as `0x${string}`
   };
-  const quoteIn = parseEther(String(proposal.devBuyEth ?? config.DEFAULT_DEV_BUY_ETH));
+  const quoteIn = parseDecimalEther(proposal.devBuyEth ?? config.DEFAULT_DEV_BUY_ETH);
 
   if (quoteIn === 0n) {
     const args = [params, LAUNCH_CONFIG_ID, NATIVE_ETH] as const;
@@ -163,7 +163,7 @@ export async function launchWithPons(
   const launched = findPonsLaunch(receipt.logs);
   if (!launched) console.warn(`[launch:${proposal.id}] Pons launch ${hash} succeeded but TokenLaunched did not decode`);
 
-  const platformFee = await sendRobinhoodPlatformFee(walletClient);
+  const platformFee = await sendRobinhoodPlatformFee(publicClient, walletClient);
 
   return {
     launchpad: "robinhood",

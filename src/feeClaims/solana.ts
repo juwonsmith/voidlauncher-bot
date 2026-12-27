@@ -3,14 +3,13 @@
 import { BagsSDK } from "@bagsfm/bags-sdk";
 import {
   ComputeBudgetProgram,
-  Connection,
+  type Connection,
   Keypair,
   LAMPORTS_PER_SOL,
   PublicKey,
   Transaction,
   VersionedTransaction,
   type AccountInfo,
-  type BlockhashWithExpiryBlockHeight,
   type TransactionInstruction
 } from "@solana/web3.js";
 import type BN from "bn.js";
@@ -18,6 +17,7 @@ import bs58 from "bs58";
 import { config } from "../config.js";
 import { callBagsApi } from "../launchpads/bags.js";
 import { loadPumpSdk } from "../launchpads/pumpportal.js";
+import { confirmSolanaTransaction, solanaConnection } from "../launchpads/solanaLaunch.js";
 import type { ClaimRun, FeeClaimed } from "./types.js";
 
 const TOKEN_PROGRAM_ID = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -257,7 +257,7 @@ async function sendInstructions(
   );
 
   const signature = await connection.sendRawTransaction(transaction.serialize(), { maxRetries: 3 });
-  await confirmSignature(connection, signature, latestBlockhash, label);
+  await confirmSolanaTransaction(signature, label);
   return { signature, received: await receivedBy(connection, signature, signer.publicKey) };
 }
 
@@ -274,27 +274,8 @@ async function sendPrebuiltTransaction(
     preflightCommitment: "confirmed"
   });
 
-  for (let attempt = 1; attempt <= 30; attempt += 1) {
-    const { value } = await connection.getSignatureStatus(signature, { searchTransactionHistory: true });
-    if (value?.err) throw new Error(`${label} failed on-chain: ${JSON.stringify(value.err)}. Solscan: ${solscanTx(signature)}`);
-    if (value?.confirmationStatus === "confirmed" || value?.confirmationStatus === "finalized") {
-      return { signature, received: await receivedBy(connection, signature, signer.publicKey) };
-    }
-    await delay(2_000);
-  }
-  throw new Error(`${label} was sent but not confirmed after 60s. Solscan: ${solscanTx(signature)}`);
-}
-
-async function confirmSignature(
-  connection: Connection,
-  signature: string,
-  latestBlockhash: BlockhashWithExpiryBlockHeight,
-  label: string
-): Promise<void> {
-  const confirmation = await connection.confirmTransaction({ signature, ...latestBlockhash }, "confirmed");
-  if (confirmation.value.err) {
-    throw new Error(`${label} failed on-chain: ${JSON.stringify(confirmation.value.err)}. Solscan: ${solscanTx(signature)}`);
-  }
+  await confirmSolanaTransaction(signature, label);
+  return { signature, received: await receivedBy(connection, signature, signer.publicKey) };
 }
 
 /** SOL the wallet gained in a confirmed transaction, network fee added back when it paid it. */
@@ -327,14 +308,6 @@ function associatedTokenAddress(owner: PublicKey, mint: PublicKey): PublicKey {
     [owner.toBuffer(), TOKEN_PROGRAM_ID.toBuffer(), mint.toBuffer()],
     ASSOCIATED_TOKEN_PROGRAM_ID
   )[0];
-}
-
-function solanaConnection(): Connection {
-  return new Connection(config.SOLANA_RPC_URL, "confirmed");
-}
-
-function solscanTx(signature: string): string {
-  return `https://solscan.io/tx/${signature}`;
 }
 
 function formatSol(lamports: bigint): string {

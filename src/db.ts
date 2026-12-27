@@ -1,7 +1,7 @@
 import dns from "node:dns";
 import { Pool, type PoolClient, type QueryResultRow } from "pg";
 import { config } from "./config.js";
-import type { CoinIdeaInput, Proposal } from "./types.js";
+import type { CoinIdeaInput, Launchpad, Proposal } from "./types.js";
 
 if (!config.DATABASE_URL) {
   throw new Error(
@@ -86,6 +86,8 @@ export interface LaunchJob {
   runAfter: string;
   startedAt?: string;
   completedAt?: string;
+  /** Failed without the bot learning whether the launch went through. */
+  outcomeUnknown: boolean;
 }
 
 export interface CustomCaOrder {
@@ -306,6 +308,18 @@ async function initializeDatabase(): Promise<void> {
     );
 
     CREATE INDEX IF NOT EXISTS idx_chat_migrations_to ON chat_migrations(to_chat_id);
+
+    -- /idea drafts, so a restart doesn't lose them halfway.
+    CREATE TABLE IF NOT EXISTS wizard_drafts (
+      draft_key TEXT PRIMARY KEY,
+      data TEXT NOT NULL,
+      touched_at TIMESTAMPTZ NOT NULL
+    );
+
+    -- heartbeat_at: the bot running the job is still alive. outcome_unknown: it failed, but the launch may have gone out.
+    ALTER TABLE launch_jobs
+      ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS outcome_unknown BOOLEAN NOT NULL DEFAULT FALSE;
   `);
 }
 
@@ -520,6 +534,7 @@ function mapProposal(row: QueryResultRow): Proposal {
   };
 }
 
+/** Saves an idea. One with a custom CA gets its order in the same step, so there's never an idea whose CA nobody makes. */
 export async function createProposal(
   idea: CoinIdeaInput,
   createdBy: number,
@@ -527,55 +542,74 @@ export async function createProposal(
   chatId: string
 ): Promise<Proposal> {
   await databaseReady;
-  const result = await pool.query(
-    `INSERT INTO proposals (
-      launchpad, name, symbol, description, website, telegram, twitter, image,
-      dev_buy_sol, dev_buy_eth, pumpfun_cashback, pumpfun_fee_shares, created_by, created_by_username, created_at,
-      custom_ca_position, custom_ca_pattern, custom_ca_fee_sol, chat_id, pair_asset, holder_reward_bps
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), $15, $16, $17, $18, $19, $20)
-    RETURNING *`,
-    [
-      idea.launchpad,
-      idea.name,
-      idea.symbol.toUpperCase(),
-      idea.description,
-      idea.website ?? null,
-      idea.telegram ?? null,
-      idea.twitter ?? null,
-      idea.image ?? null,
-      idea.devBuySol ?? null,
-      idea.devBuyEth ?? null,
-      idea.pumpfunCashback ?? null,
-      idea.pumpfunFeeShares ?? null,
-      createdBy,
-      createdByUsername ?? null,
-      idea.customCaPattern ? idea.customCaPosition ?? null : null,
-      idea.customCaPattern ?? null,
-      idea.customCaPattern ? idea.customCaFeeSol ?? null : null,
-      chatId,
-      idea.launchpad === "elysium" ? idea.pairAsset ?? null : null,
-      idea.launchpad === "elysium" ? idea.holderRewardBps ?? null : null
-    ]
-  );
-  return mapProposal(result.rows[0]);
+  return withTransaction(async (client) => {
+    const result = await client.query(
+      `INSERT INTO proposals (
+        launchpad, name, symbol, description, website, telegram, twitter, image,
+        dev_buy_sol, dev_buy_eth, pumpfun_cashback, pumpfun_fee_shares, created_by, created_by_username, created_at,
+        custom_ca_position, custom_ca_pattern, custom_ca_fee_sol, chat_id, pair_asset, holder_reward_bps
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), $15, $16, $17, $18, $19, $20)
+      RETURNING *`,
+      [
+        idea.launchpad,
+        idea.name,
+        idea.symbol.toUpperCase(),
+        idea.description,
+        idea.website ?? null,
+        idea.telegram ?? null,
+        idea.twitter ?? null,
+        idea.image ?? null,
+        idea.devBuySol ?? null,
+        idea.devBuyEth ?? null,
+        idea.pumpfunCashback ?? null,
+        idea.pumpfunFeeShares ?? null,
+        createdBy,
+        createdByUsername ?? null,
+        idea.customCaPattern ? idea.customCaPosition ?? null : null,
+        idea.customCaPattern ?? null,
+        idea.customCaPattern ? idea.customCaFeeSol ?? null : null,
+        chatId,
+        idea.launchpad === "elysium" ? idea.pairAsset ?? null : null,
+        idea.launchpad === "elysium" ? idea.holderRewardBps ?? null : null
+      ]
+    );
+    const proposal = mapProposal(result.rows[0]);
+    if (idea.customCaPattern) {
+      await client.query("INSERT INTO custom_ca_orders (proposal_id, chat_id, status, created_at) VALUES ($1, $2, 'pending', NOW())", [
+        proposal.id,
+        chatId
+      ]);
+    }
+    return proposal;
+  });
 }
 
-export async function updateProposalCashback(id: number, enabled: boolean): Promise<Proposal | undefined> {
-  await databaseReady;
-  const result = await pool.query(
-    "UPDATE proposals SET pumpfun_cashback = $1 WHERE id = $2 AND status IN ('pending', 'approved') RETURNING *",
-    [enabled, id]
-  );
-  return result.rows[0] ? mapProposal(result.rows[0]) : getProposal(id);
+export function updateProposalCashback(id: number, enabled: boolean): Promise<Proposal | undefined> {
+  return updateOpenProposal(id, "pumpfun_cashback", enabled);
 }
 
-export async function updateProposalFeeShares(id: number, feeShares?: string): Promise<Proposal | undefined> {
+export function updateProposalFeeShares(id: number, feeShares: string): Promise<Proposal | undefined> {
+  return updateOpenProposal(id, "pumpfun_fee_shares", feeShares.trim() || null);
+}
+
+/**
+ * Changes a launch setting. Returns undefined, changing nothing, once the idea launched or was rejected, or while a
+ * launch is queued or running: that launch goes out with the settings its spend card showed.
+ */
+async function updateOpenProposal(
+  id: number,
+  column: "pumpfun_cashback" | "pumpfun_fee_shares",
+  value: boolean | string | null
+): Promise<Proposal | undefined> {
   await databaseReady;
-  const result = await pool.query(
-    "UPDATE proposals SET pumpfun_fee_shares = $1 WHERE id = $2 AND status IN ('pending', 'approved') RETURNING *",
-    [feeShares?.trim() || null, id]
-  );
-  return result.rows[0] ? mapProposal(result.rows[0]) : getProposal(id);
+  return withTransaction(async (client) => {
+    // The same lock enqueueLaunchJob takes, so a launch can't be queued halfway through this.
+    const locked = await client.query("SELECT status FROM proposals WHERE id = $1 FOR UPDATE", [id]);
+    if (!["pending", "approved"].includes(String(locked.rows[0]?.status))) return undefined;
+    if (await activeLaunchJob(client, id)) return undefined;
+    const result = await client.query(`UPDATE proposals SET ${column} = $1 WHERE id = $2 RETURNING *`, [value, id]);
+    return result.rows[0] ? mapProposal(result.rows[0]) : undefined;
+  });
 }
 
 export async function getProposal(id: number): Promise<Proposal | undefined> {
@@ -612,13 +646,6 @@ export async function countOpenCustomCaOrdersByCreator(createdBy: number): Promi
   return Number(result.rows[0].n);
 }
 
-/** A group that upgrades to a supergroup gets a new chat id; its ideas stay with it. */
-export async function moveProposalsToChat(fromChatId: string, toChatId: string): Promise<number> {
-  await databaseReady;
-  const result = await pool.query("UPDATE proposals SET chat_id = $2 WHERE chat_id = $1", [fromChatId, toChatId]);
-  return result.rowCount ?? 0;
-}
-
 /** Approves a pending idea. `approved` is false when it wasn't pending: already approved, launched or rejected, or gone. */
 export async function approveProposal(id: number, adminId: number): Promise<{ proposal: Proposal | undefined; approved: boolean }> {
   await databaseReady;
@@ -640,15 +667,6 @@ export async function rejectProposal(id: number, reason: string): Promise<Propos
     [reason, id]
   );
   return result.rows[0] ? mapProposal(result.rows[0]) : getProposal(id);
-}
-
-export async function createCustomCaOrder(proposalId: number, chatId: string): Promise<void> {
-  await databaseReady;
-  await pool.query(
-    `INSERT INTO custom_ca_orders (proposal_id, chat_id, status, created_at)
-     VALUES ($1, $2, 'pending', NOW()) ON CONFLICT (proposal_id) DO NOTHING`,
-    [proposalId, chatId]
-  );
 }
 
 export async function listPendingCustomCaOrders(): Promise<PendingCustomCaOrder[]> {
@@ -734,6 +752,45 @@ function mapCustomCaOrder(row: QueryResultRow): CustomCaOrder {
   };
 }
 
+export async function saveWizardDraft(key: string, data: unknown): Promise<void> {
+  await databaseReady;
+  await pool.query(
+    `INSERT INTO wizard_drafts (draft_key, data, touched_at) VALUES ($1, $2, NOW())
+     ON CONFLICT (draft_key) DO UPDATE SET data = EXCLUDED.data, touched_at = EXCLUDED.touched_at`,
+    [key, JSON.stringify(data)]
+  );
+}
+
+export async function deleteWizardDraft(key: string): Promise<void> {
+  await databaseReady;
+  await pool.query("DELETE FROM wizard_drafts WHERE draft_key = $1", [key]);
+}
+
+/** The drafts still in progress. Ones older than `maxAgeMs` are deleted. */
+export async function loadWizardDrafts(maxAgeMs: number): Promise<Array<{ key: string; data: unknown; touchedAt: Date }>> {
+  await databaseReady;
+  await pool.query("DELETE FROM wizard_drafts WHERE touched_at < $1", [new Date(Date.now() - maxAgeMs)]);
+  const result = await pool.query("SELECT * FROM wizard_drafts");
+  return result.rows.map((row) => ({
+    key: String(row.draft_key),
+    data: JSON.parse(String(row.data)) as unknown,
+    touchedAt: new Date(row.touched_at)
+  }));
+}
+
+/** Every coin launched here on a launchpad, by any wallet, newest first. */
+export async function listAllLaunchedMints(launchpad: Launchpad): Promise<string[]> {
+  await databaseReady;
+  const result = await pool.query(
+    `SELECT mint, MAX(launch_attempts.id) AS latest FROM launch_attempts
+     JOIN proposals ON proposals.id = launch_attempts.proposal_id
+     WHERE launch_attempts.status = 'success' AND mint IS NOT NULL AND proposals.launchpad = $1
+     GROUP BY mint ORDER BY latest DESC LIMIT 1000`,
+    [launchpad]
+  );
+  return result.rows.map((row) => String(row.mint));
+}
+
 /** Coins a wallet launched successfully on one launchpad, newest first. */
 export async function listLaunchedMints(payerAddress: string, launchpad: string): Promise<string[]> {
   await databaseReady;
@@ -801,7 +858,9 @@ export async function countSuccessfulLaunchesSince(
   await databaseReady;
   const column = scope === "chat" ? "chat_id" : "actor_id";
   const result = await pool.query(
-    `SELECT COUNT(*) AS count FROM launch_attempts WHERE ${column} = $1 AND status = 'success' AND created_at >= $2`,
+    // A dry run succeeds without a transaction or a coin, and shouldn't use up the day's launches.
+    `SELECT COUNT(*) AS count FROM launch_attempts
+     WHERE ${column} = $1 AND status = 'success' AND created_at >= $2 AND (signature IS NOT NULL OR mint IS NOT NULL)`,
     [String(id), sinceIso]
   );
   return Number(result.rows[0].count);
@@ -852,43 +911,68 @@ function mapLaunchJob(row: QueryResultRow): LaunchJob {
     createdAt: asIso(row.created_at),
     runAfter: asIso(row.run_after),
     startedAt: row.started_at ? asIso(row.started_at) : undefined,
-    completedAt: row.completed_at ? asIso(row.completed_at) : undefined
+    completedAt: row.completed_at ? asIso(row.completed_at) : undefined,
+    outcomeUnknown: Boolean(row.outcome_unknown)
   };
 }
 
-export async function enqueueLaunchJob(input: LaunchJobInput): Promise<LaunchJob> {
+export type EnqueueResult =
+  | { queued: true; job: LaunchJob }
+  /** Another launch of the same idea is queued or running, in whichever mode. */
+  | { queued: false; reason: "active"; job: LaunchJob }
+  /** An earlier launch may have gone through since this spend card was posted, so the card didn't warn about it. */
+  | { queued: false; reason: "outdated_card"; job: LaunchJob }
+  | { queued: false; reason: "not_approved"; status?: Proposal["status"] };
+
+/** Queues a launch. One idea has at most one launch queued or running: a second would create a second coin. */
+export async function enqueueLaunchJob(input: LaunchJobInput, cardPostedAt?: Date): Promise<EnqueueResult> {
   await databaseReady;
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    const existing = await client.query(
-      `SELECT * FROM launch_jobs
-       WHERE proposal_id = $1 AND mode = $2 AND status IN ('queued', 'running')
-       ORDER BY id DESC LIMIT 1 FOR UPDATE`,
-      [input.proposalId, input.mode]
-    );
-    if (existing.rows[0]) {
-      await client.query("COMMIT");
-      return mapLaunchJob(existing.rows[0]);
+  return withTransaction(async (client): Promise<EnqueueResult> => {
+    // Every launch of this idea waits here for the one before it, so two presses can't both find the queue empty.
+    const proposal = await client.query("SELECT status FROM proposals WHERE id = $1 FOR UPDATE", [input.proposalId]);
+    const status = proposal.rows[0]?.status as Proposal["status"] | undefined;
+    if (status !== "approved") return { queued: false, reason: "not_approved", status };
+
+    const active = await activeLaunchJob(client, input.proposalId);
+    if (active) return { queued: false, reason: "active", job: active };
+
+    if (cardPostedAt) {
+      const unknown = await client.query(
+        `SELECT * FROM launch_jobs WHERE proposal_id = $1 AND outcome_unknown AND completed_at > $2 ORDER BY id DESC LIMIT 1`,
+        [input.proposalId, cardPostedAt]
+      );
+      if (unknown.rows[0]) return { queued: false, reason: "outdated_card", job: mapLaunchJob(unknown.rows[0]) };
     }
+
     const inserted = await client.query(
       `INSERT INTO launch_jobs (
         proposal_id, launchpad, mode, chat_id, actor_id, actor_username, created_at, run_after
       ) VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW()) RETURNING *`,
       [input.proposalId, input.launchpad, input.mode, input.chatId, input.actorId ?? null, input.actorUsername ?? null]
     );
-    await client.query("COMMIT");
-    return mapLaunchJob(inserted.rows[0]);
-  } catch (error) {
-    await client.query("ROLLBACK");
-    if (isUniqueViolation(error)) {
-      const existing = await getActiveLaunchJob(input.proposalId, input.mode);
-      if (existing) return existing;
-    }
-    throw error;
-  } finally {
-    client.release();
-  }
+    return { queued: true, job: mapLaunchJob(inserted.rows[0]) };
+  });
+}
+
+/** Takes an idea's launch back out of the queue. One that's already running can't be stopped: it may have been sent. */
+export async function cancelQueuedLaunch(proposalId: number): Promise<"cancelled" | "running" | "none"> {
+  await databaseReady;
+  const cancelled = await pool.query(
+    `UPDATE launch_jobs SET status = 'failed', last_error = 'Cancelled before it started.', completed_at = NOW()
+     WHERE proposal_id = $1 AND status = 'queued' RETURNING id`,
+    [proposalId]
+  );
+  if (cancelled.rows[0]) return "cancelled";
+  return (await getActiveLaunchJob(proposalId)) ? "running" : "none";
+}
+
+/** An idea's newest launch that may have gone through without the bot being able to tell. */
+export async function latestUnknownLaunch(proposalId: number): Promise<LaunchJob | undefined> {
+  await databaseReady;
+  const result = await pool.query("SELECT * FROM launch_jobs WHERE proposal_id = $1 AND outcome_unknown ORDER BY id DESC LIMIT 1", [
+    proposalId
+  ]);
+  return result.rows[0] ? mapLaunchJob(result.rows[0]) : undefined;
 }
 
 export async function getLaunchJob(id: number): Promise<LaunchJob | undefined> {
@@ -897,26 +981,39 @@ export async function getLaunchJob(id: number): Promise<LaunchJob | undefined> {
   return result.rows[0] ? mapLaunchJob(result.rows[0]) : undefined;
 }
 
-async function getActiveLaunchJob(proposalId: number, mode: LaunchJob["mode"]): Promise<LaunchJob | undefined> {
-  const result = await pool.query(
-    `SELECT * FROM launch_jobs
-     WHERE proposal_id = $1 AND mode = $2 AND status IN ('queued', 'running')
-     ORDER BY id DESC LIMIT 1`,
-    [proposalId, mode]
+/** The idea's queued or running launch, if it has one. */
+export async function getActiveLaunchJob(proposalId: number): Promise<LaunchJob | undefined> {
+  await databaseReady;
+  return activeLaunchJob(pool, proposalId);
+}
+
+async function activeLaunchJob(client: Pick<PoolClient, "query">, proposalId: number): Promise<LaunchJob | undefined> {
+  const result = await client.query(
+    "SELECT * FROM launch_jobs WHERE proposal_id = $1 AND status IN ('queued', 'running') ORDER BY id DESC LIMIT 1",
+    [proposalId]
   );
   return result.rows[0] ? mapLaunchJob(result.rows[0]) : undefined;
 }
 
-// A running job older than this belonged to a process that died. It may already have sent its transaction, and a new
-// attempt would launch a second coin and spend again, so it is never retried: see failStaleLaunchJobs.
-const STALE_LAUNCH_JOB_INTERVAL = "15 minutes";
+// A running job whose bot stopped reporting in belonged to a process that died. It may already have sent its
+// transaction, and a new attempt would launch a second coin and spend again, so it is never retried: see
+// failStaleLaunchJobs. Jobs from before heartbeats existed get longer.
+export const LAUNCH_HEARTBEAT_MS = 30_000;
+const LAUNCH_JOB_STALE_AT = `CASE WHEN heartbeat_at IS NULL THEN started_at + INTERVAL '15 minutes'
+  ELSE GREATEST(heartbeat_at, started_at) + INTERVAL '3 minutes' END`;
 export const INTERRUPTED_LAUNCH_JOB = "Interrupted by a restart. It may or may not have gone through.";
+
+/** Says the bot is still working on a job. */
+export async function touchLaunchJob(id: number): Promise<void> {
+  await databaseReady;
+  await pool.query("UPDATE launch_jobs SET heartbeat_at = NOW() WHERE id = $1 AND status = 'running'", [id]);
+}
 
 export async function failStaleLaunchJobs(): Promise<LaunchJob[]> {
   await databaseReady;
   const result = await pool.query(
-    `UPDATE launch_jobs SET status = 'failed', last_error = $1, completed_at = NOW()
-     WHERE status = 'running' AND started_at < NOW() - INTERVAL '${STALE_LAUNCH_JOB_INTERVAL}'
+    `UPDATE launch_jobs SET status = 'failed', last_error = $1, completed_at = NOW(), outcome_unknown = TRUE
+     WHERE status = 'running' AND ${LAUNCH_JOB_STALE_AT} < NOW()
      RETURNING *`,
     [INTERRUPTED_LAUNCH_JOB]
   );
@@ -935,7 +1032,7 @@ export async function claimNextLaunchJob(maxAttempts: number): Promise<LaunchJob
     if (!result.rows[0]) return undefined;
     const claimed = await client.query(
       `UPDATE launch_jobs
-       SET status = 'running', attempts = attempts + 1, started_at = NOW()
+       SET status = 'running', attempts = attempts + 1, started_at = NOW(), heartbeat_at = NOW()
        WHERE id = $1 AND status = 'queued' RETURNING *`,
       [result.rows[0].id]
     );
@@ -948,7 +1045,7 @@ export async function nextLaunchJobRunAt(maxAttempts: number): Promise<Date | un
   await databaseReady;
   const result = await pool.query(
     `SELECT MIN(
-       CASE WHEN status = 'queued' THEN run_after ELSE started_at + INTERVAL '${STALE_LAUNCH_JOB_INTERVAL}' END
+       CASE WHEN status = 'queued' THEN run_after ELSE ${LAUNCH_JOB_STALE_AT} END
      ) AS next_run_at
      FROM launch_jobs
      WHERE (status = 'queued' AND attempts < $1) OR status = 'running'`,
@@ -966,23 +1063,50 @@ export async function completeLaunchJob(id: number, signature?: string, mint?: s
   );
 }
 
-export async function failLaunchJob(id: number, error: string, retryDelayMs: number, maxAttempts: number): Promise<void> {
+/** Ends a failed attempt and returns whether the job went back in the queue. `outcomeUnknown`: the launch may have gone out. */
+export async function failLaunchJob(
+  id: number,
+  error: string,
+  options: { retryDelayMs: number; maxAttempts: number; outcomeUnknown?: boolean }
+): Promise<boolean> {
   await databaseReady;
   const job = await getLaunchJob(id);
-  if (!job) return;
-  const willRetry = job.attempts < maxAttempts;
+  if (!job) return false;
+  const willRetry = !options.outcomeUnknown && job.attempts < options.maxAttempts;
   await pool.query(
     `UPDATE launch_jobs
-     SET status = $1, last_error = $2, run_after = $3, completed_at = $4
-     WHERE id = $5`,
+     SET status = $1, last_error = $2, run_after = $3, completed_at = $4, outcome_unknown = $5
+     WHERE id = $6`,
     [
       willRetry ? "queued" : "failed",
       error,
-      new Date(Date.now() + retryDelayMs),
+      new Date(Date.now() + options.retryDelayMs),
       willRetry ? null : new Date(),
+      options.outcomeUnknown ?? false,
       id
     ]
   );
+  return willRetry;
+}
+
+/** The launch that created an idea's coin: which wallet paid, and the coin. */
+export async function findSuccessfulLaunch(
+  proposalId: number
+): Promise<{ mode: LaunchJob["mode"]; mint: string; payerAddress?: string; chatId?: string; actorId?: number } | undefined> {
+  await databaseReady;
+  const result = await pool.query(
+    `SELECT * FROM launch_attempts WHERE proposal_id = $1 AND status = 'success' AND mint IS NOT NULL ORDER BY id DESC LIMIT 1`,
+    [proposalId]
+  );
+  const row = result.rows[0];
+  if (!row) return undefined;
+  return {
+    mode: String(row.mode) as LaunchJob["mode"],
+    mint: String(row.mint),
+    payerAddress: row.payer_address ? String(row.payer_address) : undefined,
+    chatId: row.chat_id ? String(row.chat_id) : undefined,
+    actorId: row.actor_id === null || row.actor_id === undefined ? undefined : Number(row.actor_id)
+  };
 }
 
 export async function recentLaunchJobs(limit = 8): Promise<LaunchJob[]> {
@@ -1028,6 +1152,20 @@ export async function releaseVanityMint(id: number): Promise<void> {
   );
 }
 
+/** Mints a launch reserved and never settled, because the bot stopped partway. None belongs to a launch still running. */
+export async function listAbandonedVanityMints(): Promise<Array<{ id: number; address: string }>> {
+  await databaseReady;
+  const result = await pool.query(
+    `SELECT id, address FROM vanity_mints
+     WHERE status = 'reserved' AND reserved_at < NOW() - INTERVAL '30 minutes'
+       AND NOT EXISTS (
+         SELECT 1 FROM launch_jobs WHERE launch_jobs.proposal_id = vanity_mints.proposal_id AND launch_jobs.status = 'running'
+       )
+     ORDER BY id LIMIT 50`
+  );
+  return result.rows.map((row) => ({ id: Number(row.id), address: String(row.address) }));
+}
+
 export async function countAvailableVanityMints(suffix: string): Promise<number> {
   await databaseReady;
   const result = await pool.query(
@@ -1035,6 +1173,12 @@ export async function countAvailableVanityMints(suffix: string): Promise<number>
     [suffix]
   );
   return Number(result.rows[0].count);
+}
+
+/** Takes a mint the bot can't use out of the pool for good. */
+export async function quarantineVanityMint(id: number): Promise<void> {
+  await databaseReady;
+  await pool.query("UPDATE vanity_mints SET status = 'invalid' WHERE id = $1", [id]);
 }
 
 export async function quarantineInexactVanityMints(suffix: string): Promise<number> {

@@ -1,22 +1,45 @@
 // Sending a Solana launch and finding out whether it landed, shared by the Pump.fun, Bonk and Bags launchers.
-import { SendTransactionError, type Connection } from "@solana/web3.js";
+import { Connection, SendTransactionError } from "@solana/web3.js";
 import { config } from "../config.js";
 import { LaunchSentError, LaunchStoppedError } from "../launchErrors.js";
 
 const RPC_TIMEOUT_MS = 15_000;
+const CONNECTION_TIMEOUT_MS = 30_000;
+
+/** A Solana connection whose requests give up in the end. On its own, web3.js waits forever for an RPC that went quiet. */
+export function solanaConnection(): Connection {
+  return new Connection(config.SOLANA_RPC_URL, {
+    commitment: "confirmed",
+    fetch: (input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(CONNECTION_TIMEOUT_MS) })
+  });
+}
 
 /**
  * Broadcasts a signed launch. Throws only when the RPC answered that it refused the transaction, so nothing went out.
  * With any other failure the RPC may have passed it on before the connection broke, so the caller has to go on and look
  * for it with confirmSolanaLaunch.
  */
-export async function broadcastSolanaLaunch(connection: Connection, transaction: Uint8Array, proposalId: number): Promise<void> {
+export async function broadcastSolanaLaunch(connection: Connection, transaction: Uint8Array, proposalId: number | string): Promise<void> {
   try {
     await connection.sendRawTransaction(transaction, { maxRetries: 3, skipPreflight: false, preflightCommitment: "confirmed" });
   } catch (error) {
     if (error instanceof SendTransactionError && !/already been processed|internal error|timed? ?out/i.test(error.message)) throw error;
     console.warn(`[launch:${proposalId}] no clear answer to the launch broadcast; looking for it on-chain: ${describe(error)}`);
   }
+}
+
+/**
+ * Waits a limited time for a transaction that isn't a launch: a fee, or a claim. Throws if it failed, or if the bot can't
+ * tell; the message then says it was sent.
+ */
+export async function confirmSolanaTransaction(signature: string, label: string): Promise<void> {
+  for (let attempt = 1; attempt <= config.LAUNCH_CONFIRM_ATTEMPTS; attempt += 1) {
+    const status = await ask(label, () => getSignatureStatus(signature));
+    if (status?.err) throw new Error(`${label} failed on-chain: ${JSON.stringify(status.err)}. Solscan: https://solscan.io/tx/${signature}`);
+    if (status?.confirmationStatus === "confirmed" || status?.confirmationStatus === "finalized") return;
+    await delay(config.LAUNCH_CONFIRM_DELAY_MS);
+  }
+  throw new Error(`${label} was sent, but the bot couldn't confirm it. Check it on Solscan: https://solscan.io/tx/${signature}`);
 }
 
 /**
@@ -66,7 +89,7 @@ async function onChainFailure(proposalId: number, signature: string, err: unknow
 }
 
 /** One question to the RPC while waiting. A failure is no answer, and the next round asks again. */
-async function ask<T>(proposalId: number, question: () => Promise<T>): Promise<T | undefined> {
+async function ask<T>(proposalId: number | string, question: () => Promise<T>): Promise<T | undefined> {
   try {
     return await question();
   } catch (error) {

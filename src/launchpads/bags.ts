@@ -1,11 +1,11 @@
 import { downloadImage } from "./imageFetch.js";
 import { BagsSDK } from "@bagsfm/bags-sdk";
-import { Connection, Keypair, PublicKey, VersionedTransaction } from "@solana/web3.js";
+import { Keypair, PublicKey, type Connection, type VersionedTransaction } from "@solana/web3.js";
 import bs58 from "bs58";
 import { config } from "../config.js";
 import { validateImageFile } from "../imageValidation.js";
 import type { LaunchResult, Proposal } from "../types.js";
-import { broadcastSolanaLaunch, confirmSolanaLaunch } from "./solanaLaunch.js";
+import { broadcastSolanaLaunch, confirmSolanaLaunch, solanaConnection } from "./solanaLaunch.js";
 
 export async function launchWithBags(proposal: Proposal, signerSecretKeyBase58: string): Promise<LaunchResult> {
   if (!config.BAGS_API_KEY) {
@@ -21,10 +21,11 @@ export async function launchWithBags(proposal: Proposal, signerSecretKeyBase58: 
     );
   }
 
-  const connection = new Connection(config.SOLANA_RPC_URL, "confirmed");
+  const connection = solanaConnection();
   const sdk = new BagsSDK(config.BAGS_API_KEY, connection, "confirmed");
   const launchWallet = Keypair.fromSecretKey(bs58.decode(signerSecretKeyBase58));
-  const image = proposal.image;
+  // Always the file itself: given a link, Bags would fetch it and skip this bot's image checks.
+  const bagsImage = await bagsImageInput(proposal.image, proposal.symbol);
 
   console.log(`[launch:${proposal.id}] creating Bags metadata`);
   const tokenInfo = await callBagsApi("Bags metadata creation", async () =>
@@ -35,7 +36,7 @@ export async function launchWithBags(proposal: Proposal, signerSecretKeyBase58: 
       telegram: proposal.telegram,
       twitter: proposal.twitter,
       website: proposal.website,
-      ...(image.startsWith("telegram:") ? { image: await bagsImageInput(image, proposal.symbol) } : { imageUrl: image })
+      image: bagsImage
     })
   );
   const tokenMint = new PublicKey(tokenInfo.tokenMint);

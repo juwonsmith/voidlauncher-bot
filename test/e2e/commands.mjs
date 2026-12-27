@@ -1035,13 +1035,13 @@ await scenario("cashback and fee sharing", async () => {
   const off = await expectReply("a group admin turns cashback off", U.admin, A, `/cashback ${P} off`, "Cashback: <b>Off</b>");
   check("...and the settings show it", textOf(off).includes(`Fee Settings #${P}`));
 
-  await refused("/setfees with no arguments shows its usage", U.admin, A, "/setfees", "Usage: /setfees <proposal_id> none|creator|wallet:bps,wallet:bps");
+  await refused("/setfees with no arguments shows its usage", U.admin, A, "/setfees", "Usage: /setfees <proposal_id> none|creator|wallet:percent,wallet:percent");
   await refused("/setfees on a Bonk idea says it's Pump.fun only", U.admin, A, `/setfees ${K} creator`, "Fee sharing only applies to Pump.fun proposals.");
-  await expectReply("/setfees with shares that don't add up says so", U.admin, A, `/setfees ${P} ${FEE_WALLET}:60,creator:50`, "must total 10000");
+  await expectReply("/setfees with shares that don't add up says so", U.admin, A, `/setfees ${P} ${FEE_WALLET}:60,creator:50`, "This adds up to 110%");
   await expectReply("/setfees with a share that isn't a number says so", U.admin, A, `/setfees ${P} creator:lots`, "wallet:percent pairs");
   await expectReply("/setfees with a wallet that isn't one says so", U.admin, A, `/setfees ${P} NotAWallet:100`, "real Solana wallet addresses");
   const split = await expectReply("a group admin sets a 50/50 split", U.admin, A, `/setfees ${P} ${FEE_WALLET}:50,creator:50`, `Fee Settings #${P}`);
-  check("...and the settings show it", textOf(split).includes(`${FEE_WALLET}:5000,creator:5000`), textOf(split));
+  check("...and the settings show it", textOf(split).includes(`${FEE_WALLET.slice(0, 4)}...${FEE_WALLET.slice(-4)}</code> 50% / Creator 50%`), textOf(split));
   await expectReply("...and back to none", U.admin, A, `/setfees ${P} none`, "Fee Share: <b>None</b>");
 
   const { mark } = await expectAnswer("Cashback button: a group admin toggles it", U.admin, A, `cashback_toggle:${P}`, /Cashback (enabled|disabled)\./);
@@ -1054,7 +1054,7 @@ await scenario("cashback and fee sharing", async () => {
   const creator = await expectAnswer("Creator 100%: a group admin sets it", U.admin, A, `fees_set:${P}:creator`, "Fee settings updated.");
   await expectAfter("...and the settings show it", creator.mark, A, "Fee Share: <b>Creator 100%</b>");
   await expectAnswer("No Fee Sharing: a group admin sets it", U.admin, A, `fees_set:${P}:none`, "Fee settings updated.");
-  await expectAnswer("a fee split button with a bad split is refused with the reason", U.admin, A, `fees_set:${P}:NotAWallet`, "real Solana wallet addresses");
+  await expectAnswer("a fee split button with a bad split is refused with the reason", U.admin, A, `fees_set:${P}:NotAWallet`, "wallet:percent pairs");
   await refusedButton("a fee button: a plain member can't", U.member, A, `fees_set:${P}:creator`, "Only the idea's creator (until it's approved, from a DM or its group) and its group's admins can edit this.");
   const custom = await expectAnswer("Custom Split: a group admin is shown how", U.admin, A, `fees_custom_prompt:${P}`, "Send custom split.");
   await expectAfter("...with the /setfees example", custom.mark, A, `/setfees ${P} WALLET1:50,WALLET2:50`);
@@ -1072,9 +1072,9 @@ await scenario("cashback and fee sharing", async () => {
 let PWIZ, KWIZ, PWIZ2, RWIZ, EWIZ, EDM, EOWN, OPW;
 await scenario("the wizard: Pump.fun in a group, every step", async () => {
   const w = wizardFor(U.creator, A);
-  await wizCommand("/idea opens the wizard at the launchpad step", w, "/idea", "Step 1/8: Choose Launchpad");
+  await wizCommand("/idea opens the wizard at the launchpad step", w, "/idea", "Choose Launchpad");
   check("...offering all five launchpads and Cancel", ["pumpfun", "bonk", "bags", "robinhood", "elysium"].every((l) => buttonsOf(w.prompt?.call).includes(`wizard:launchpad:${l}`)) && buttonsOf(w.prompt?.call).includes("wizard:cancel"), buttonsOf(w.prompt?.call).join(" "));
-  await refusedButton("someone else pressing a button on it is turned away", U.member, A, "wizard:launchpad:bonk", "Start with /idea.", { messageId: w.prompt?.id });
+  await refusedButton("someone else pressing a button on it is turned away", U.member, A, "wizard:launchpad:bonk", "No draft in progress. Start with /idea.", { messageId: w.prompt?.id });
   await wizPress("choosing Pump.fun asks for the name", w, "wizard:launchpad:pumpfun", "Selected pumpfun.", "Reply with the coin name");
   check("...as a reply the group can see is for this person", w.prompt?.call.payload.reply_markup?.force_reply === true);
   await expectSilence("a message that doesn't reply to the question is left alone", sendText(U.creator, A, "Wizard Pump"), A);
@@ -1116,11 +1116,11 @@ await scenario("the wizard: Pump.fun in a group, every step", async () => {
     check(`...the preview shows ${needle.replace(/<\/?b>/g, "")}`, preview.includes(needle), preview);
   }
   check("...with Submit and Cancel", ["wizard:submit", "wizard:cancel"].every((b) => buttonsOf(w.prompt?.call).includes(b)));
-  await refusedButton("someone else pressing Submit is turned away", U.admin, A, "wizard:submit", "Start with /idea.", { messageId: w.prompt?.id });
+  await refusedButton("someone else pressing Submit is turned away", U.admin, A, "wizard:submit", "No draft in progress. Start with /idea.", { messageId: w.prompt?.id });
   const submitted = await wizPress("Submit turns the preview into the idea's card", w, "wizard:submit", "Submitted.", "Proposal Submitted");
   PWIZ = idOf(textOf(submitted.call));
   await expectAfter("...and says the custom CA is being made", submitted.answer ? calls.indexOf(submitted.answer) : 0, A, `Generating custom CA for #${PWIZ}`);
-  await expectAnswer("an old wizard button after submitting says to start again", U.creator, A, "wizard:launchpad:pumpfun", "Start with /idea.", { messageId: w.prompt?.id });
+  await expectAnswer("an old wizard button after submitting says to start again", U.creator, A, "wizard:launchpad:pumpfun", "No draft in progress. Start with /idea.", { messageId: w.prompt?.id });
 });
 
 await scenario("the wizard: buttons left on answered questions do nothing", async () => {
@@ -1252,7 +1252,7 @@ await scenario("the wizard: Bags in a DM, cancelled", async () => {
   await wizPhoto("photo", w, { fileId: "wbags-logo", width: 600, height: 600 }, "Choose the initial buy amount");
   await wizPress("0.01 goes straight to the preview (no custom CA for Bags)", w, "wizard:devbuy:0.01", "Dev buy set.", "<b>Preview #0</b>");
   await wizPress("Cancel", w, "wizard:cancel", "Cancelled.", "Draft cancelled.");
-  await refused("/skip with no draft says so", U.stranger, U.stranger, "/skip", "No active draft. Start with /idea.");
+  await refused("/skip with no draft says so", U.stranger, U.stranger, "/skip", "No draft in progress. Start with /idea.");
   await expectSilence("plain text with no draft is left alone", sendText(U.stranger, U.stranger, "hello?"), U.stranger);
   await expectSilence("a photo with no draft is left alone", sendPhoto(U.stranger, U.stranger, { fileId: "loose-photo" }), U.stranger);
 });
@@ -1357,7 +1357,7 @@ await scenario("the wizard: /cancel, and a ticker from the shortcut that isn't v
   await wizPress("Robinhood", w, "wizard:launchpad:robinhood", "Selected robinhood.", "coin name");
   await refused("/cancel drops the draft", U.owner, A, "/cancel", "Draft cancelled.");
   await expectSilence("a reply to the old question is then left alone", sendText(U.owner, A, "Too Late", { replyTo: w.prompt?.id }), A);
-  await refusedButton("the old launchpad button says to start again", U.owner, A, "wizard:launchpad:bonk", "Start with /idea.", { messageId: launchpadPrompt?.id });
+  await refusedButton("the old launchpad button says to start again", U.owner, A, "wizard:launchpad:bonk", "No draft in progress. Start with /idea.", { messageId: launchpadPrompt?.id });
 
   const bad = wizardFor(U.stranger, U.stranger);
   await wizCommand("/idea robinhood Bad Ticker X-Y: the ticker is checked up front", bad, "/idea robinhood Bad Ticker X-Y", "Ticker must be 2-10 letters or numbers");
@@ -1546,10 +1546,44 @@ await scenario("exporting wallet keys", async () => {
   check("...which is its new id's EVM wallet", /0x[0-9a-fA-F]{64}/.test(textOf(upgraded)));
 });
 
+await scenario("the wizard: a name without a launchpad, and an image sent as a file", async () => {
+  const w = wizardFor(U.stranger, U.stranger);
+  await wizCommand("/idea with only a name and ticker asks for the launchpad", w, "/idea Void Cat VCAT", "Choose Launchpad");
+  await wizPress("...and keeps the name and ticker", w, "wizard:launchpad:bags", "Selected bags.", "Reply with a short description");
+  await wizSay("description", w, "A draft with its picture sent as a file.", "website link");
+  await wizPress("Skip website", w, "wizard:skip:website", "Skipped.", "Telegram");
+  await wizPress("Skip Telegram", w, "wizard:skip:telegram", "Skipped.", "Twitter");
+  await wizPress("Skip Twitter", w, "wizard:skip:twitter", "Skipped.", "image");
+  const file = async (name, fields, matcher, error) => {
+    const document = { file_id: "wfile", file_unique_id: "wfile-u", file_size: 40_000, ...fields };
+    const mark = calls.length;
+    push({ message: message(w.from, w.chatId, { document }) }, `${who(w.from)}: a ${fields.mime_type} file`);
+    const call = await nextOut(mark, w.chatId);
+    judge(name, call, matcher);
+    if (call && !error) w.prompt = promptOf(call);
+  };
+  await file("a PDF is refused", { mime_type: "application/pdf" }, "isn't a PNG, JPG, WebP or GIF", true);
+  await file("an image file over the size limit is refused", { mime_type: "image/png", file_size: 9_000_000 }, "too large", true);
+  await file("an image file is taken", { mime_type: "image/png" }, "Choose the initial buy amount");
+  await wizSay("an amount that isn't plain is refused", w, "0x10", "Send a valid SOL amount", { error: true });
+  await wizSay("0.02 goes to the preview, with the name from the command", w, "0.02", (t) => t.includes("Void Cat") && t.includes("VCAT"));
+  await wizPress("Cancel", w, "wizard:cancel", "Cancelled.", "Draft cancelled.");
+});
+
+await scenario("/retryfees and pasted ideas", async () => {
+  await refused("/retryfees with no id shows its usage", U.admin, A, "/retryfees", "Usage: /retryfees <proposal_id>");
+  await refused("/retryfees on an idea that hasn't launched", U.admin, A, `/retryfees ${P}`, `Proposal #${P} hasn't launched, so there's nothing to set up yet.`);
+  await refused("/retryfees on a Bonk idea", U.admin, A, `/retryfees ${K}`, "Fee sharing only applies to Pump.fun coins.");
+  await expectReply("/retryfees from another group is refused", U.stranger, B, `/retryfees ${P}`, (t) => !t.includes("hasn't launched"));
+  const pasted = "/idea pumpfun\nName: Paste Coin\nSymbol: PASTE\nDescription: A pasted coin for the commands run.";
+  await expectReply("a pasted idea without an image is refused", U.member, A, pasted, "needs an image");
+  await expectReply("a pasted idea with a misspelt field says which", U.member, A, `${pasted}\nWebiste: https://example.com\nImage: ${IMAGE_URL}`, "Webiste");
+});
+
 // ======================================================================================== buttons from nowhere
 await scenario("buttons pressed by the wrong people or sent without their message", async () => {
-  await refusedButton("a wizard button with no draft", U.member, A, "wizard:submit", "Start with /idea.", { forged: true });
-  await refusedButton("a wizard button with no draft, in a DM", U.member, U.member, "wizard:pair:HYPE", "Start with /idea.");
+  await refusedButton("a wizard button with no draft", U.member, A, "wizard:submit", "No draft in progress. Start with /idea.", { forged: true });
+  await refusedButton("a wizard button with no draft, in a DM", U.member, U.member, "wizard:pair:HYPE", "No draft in progress. Start with /idea.");
   await expectAnswer("an export button with no wallets behind it, in a DM", U.member, U.member, "export_group:-1000000009999", "Exporting...");
   const unknown = tap(U.member, A, "no_such_button:1");
   const answer = await maybeFind(unknown.mark, answerTo(unknown.id), 5_000);

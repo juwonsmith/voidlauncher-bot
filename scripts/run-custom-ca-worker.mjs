@@ -13,6 +13,8 @@ const token = process.env.GRINDER_API_TOKEN ?? "";
 const pollMs = positiveNumber(process.env.CUSTOM_CA_POLL_SECONDS, 15) * 1000;
 const workers = positiveNumber(process.env.CUSTOM_CA_WORKERS, os.availableParallelism());
 const orderCheckMs = 30_000;
+// How long one order may search while others wait. Every key tried is an independent draw, so stopping loses nothing.
+const turnMs = positiveNumber(process.env.CUSTOM_CA_TURN_MINUTES, 10) * 60_000;
 const binaryPath = path.join(
   "rust",
   "vanity-worker",
@@ -22,6 +24,8 @@ const binaryPath = path.join(
 );
 
 let child;
+/** The order that had the last turn. */
+let lastWorked;
 let stopping = false;
 
 if (!botUrl || !token) {
@@ -57,12 +61,14 @@ async function main() {
       continue;
     }
 
-    const order = orders[0];
+    // Take turns, so one order that fails or takes hours doesn't hold up the rest.
+    const order = orders[(orders.findIndex((pending) => pending.proposalId === lastWorked) + 1) % orders.length];
     if (!order) {
       await sleep(pollMs);
       continue;
     }
 
+    lastWorked = order.proposalId;
     try {
       await grind(order);
     } catch (error) {
@@ -100,6 +106,9 @@ function grind(order) {
         .then((orders) => {
           if (!orders.some((pending) => pending.proposalId === order.proposalId)) {
             console.log(`Order #${order.proposalId} is no longer pending; stopping.`);
+            finish(resolve);
+          } else if (orders.length > 1 && Date.now() - startedAt >= turnMs) {
+            console.log(`Order #${order.proposalId}: letting another order have a turn.`);
             finish(resolve);
           }
         })

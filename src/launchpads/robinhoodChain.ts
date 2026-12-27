@@ -6,10 +6,11 @@ import {
   getAddress,
   http,
   isAddress,
-  parseEther,
   type PrivateKeyAccount
 } from "viem";
+import { parseDecimalEther } from "../amounts.js";
 import { config } from "../config.js";
+import { UnconfirmedTransactionError, sendEvmTransaction } from "./evmLaunch.js";
 
 export const ROBINHOOD_EXPLORER_URL = "https://robinhoodchain.blockscout.com";
 
@@ -50,10 +51,12 @@ export function robinhoodWalletClient(account: PrivateKeyAccount) {
 }
 
 /**
- * Sends ROBINHOOD_PLATFORM_FEE_ETH to the Robinhood treasury after a successful launch. Failures come back as an
- * error string instead of throwing, so a launch that already went through is never reported as failed.
+ * Sends ROBINHOOD_PLATFORM_FEE_ETH to the Robinhood treasury after a successful launch, and waits for it to land before
+ * calling it paid. Failures come back as an error string instead of throwing, so a launch that already went through is
+ * never reported as failed.
  */
 export async function sendRobinhoodPlatformFee(
+  publicClient: ReturnType<typeof robinhoodPublicClient>,
   walletClient: ReturnType<typeof robinhoodWalletClient>
 ): Promise<{ url?: string; error?: string }> {
   const feeEth = config.ROBINHOOD_PLATFORM_FEE_ETH;
@@ -62,9 +65,14 @@ export async function sendRobinhoodPlatformFee(
   if (!isAddress(treasury)) return { error: "ROBINHOOD_PLATFORM_TREASURY_WALLET is not a valid EVM address." };
 
   try {
-    const hash = await walletClient.sendTransaction({ to: getAddress(treasury), value: parseEther(String(feeEth)) });
-    return { url: `${ROBINHOOD_EXPLORER_URL}/tx/${hash}` };
+    const receipt = await sendEvmTransaction(
+      { publicClient, walletClient, txUrl: robinhoodTxUrl },
+      { to: getAddress(treasury), data: "0x", value: parseDecimalEther(feeEth) }
+    );
+    const url = robinhoodTxUrl(receipt.transactionHash);
+    return receipt.status === "success" ? { url } : { error: `The fee transfer reverted: ${url}` };
   } catch (error) {
+    if (error instanceof UnconfirmedTransactionError) return { error: `Sent, but not confirmed yet: ${robinhoodTxUrl(error.hash)}` };
     return { error: error instanceof Error ? error.message.split("\n")[0] : String(error) };
   }
 }

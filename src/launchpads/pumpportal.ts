@@ -1,7 +1,7 @@
 import { downloadImage } from "./imageFetch.js";
 import {
   ComputeBudgetProgram,
-  Connection,
+  type Connection,
   Keypair,
   LAMPORTS_PER_SOL,
   PublicKey,
@@ -18,17 +18,28 @@ import { customCaFeeSol, customCaKeypairProblem, describeCustomCa } from "../cus
 import {
   consumeVanityMint,
   getCustomCaOrder,
+  listAbandonedVanityMints,
   markCustomCaOrderUsed,
   markVanityMintUsed,
+  quarantineVanityMint,
   releaseCustomCaOrder,
   releaseVanityMint,
   reserveCustomCaOrder
 } from "../db.js";
-import { LaunchSentError, LaunchStoppedError } from "../launchErrors.js";
+import { feeRecipients } from "../feeShares.js";
+import { LaunchSentError, LaunchStoppedError, NonRetryableLaunchError } from "../launchErrors.js";
+import { effectiveCashback, effectiveFeeShares } from "../launchSettings.js";
 import { imageValidationSummary, validateImageFile } from "../imageValidation.js";
 import type { LaunchResult, Proposal } from "../types.js";
-import { decryptMintSecret, getSolBalance } from "../wallets.js";
-import { accountExists, broadcastSolanaLaunch, confirmSolanaLaunch, getSignatureStatus } from "./solanaLaunch.js";
+import { decryptMintSecret, getSolBalance, readPoolMintSecret } from "../wallets.js";
+import {
+  accountExists,
+  broadcastSolanaLaunch,
+  confirmSolanaLaunch,
+  confirmSolanaTransaction,
+  getSignatureStatus,
+  solanaConnection
+} from "./solanaLaunch.js";
 
 type PumpSdkPackage = {
   getBuyTokenAmountFromSolAmount: (args: {
@@ -44,7 +55,11 @@ type PumpSdkPackage = {
     createAndBuyInstructions: (args: Record<string, unknown>) => Promise<unknown[]>;
     createSharingConfigWithSocialRecipients: (args: Record<string, unknown>) => Promise<unknown[]>;
   };
+  feeSharingConfigPda: (mint: PublicKey) => PublicKey;
 };
+
+const PUMPPORTAL_TIMEOUT_MS = 60_000;
+const UPLOAD_TIMEOUT_MS = 60_000;
 
 interface PinataResponse {
   data?: {
@@ -78,7 +93,6 @@ export interface PlatformFeeResult {
   error?: string;
 }
 
-class NonRetryableLaunchError extends LaunchStoppedError {}
 
 // The SDK's ESM build is plain .js in a package without "type": "module", which Node only loads from 20.19/22.7 on
 // (Render runs 20.18). Its CommonJS build loads on any version and shares @solana/web3.js with the bot, since that
@@ -164,7 +178,7 @@ export async function launchWithPumpFunSdk(
     priorityFeeForLaunchpad(proposal.launchpad),
     customCaFeeSol(proposal)
   );
-  validatePumpFunFeeShares(proposal, signerKeypair.publicKey);
+  pumpFunFeeRecipients(proposal, signerKeypair.publicKey);
 
   const mintKeypair = await getMintKeypair(proposal);
   const mintSigner = Keypair.fromSecretKey(bs58.decode(mintKeypair.secretKeyBase58));
@@ -335,7 +349,7 @@ export async function sendPlatformFeeIfEnabled(
     throw new Error("Platform fee signer secret does not match wallet address.");
   }
 
-  const connection = new Connection(config.SOLANA_RPC_URL, "confirmed");
+  const connection = solanaConnection();
   const lamports = Math.round(platformFeeSol * LAMPORTS_PER_SOL);
   const transaction = new Transaction().add(
     SystemProgram.transfer({
@@ -349,25 +363,9 @@ export async function sendPlatformFeeIfEnabled(
   transaction.recentBlockhash = latestBlockhash.blockhash;
   transaction.sign(signerKeypair);
 
-  const signature = await connection.sendRawTransaction(transaction.serialize(), {
-    maxRetries: 3,
-    skipPreflight: false
-  });
-  const confirmation = await connection.confirmTransaction(
-    {
-      signature,
-      blockhash: latestBlockhash.blockhash,
-      lastValidBlockHeight: latestBlockhash.lastValidBlockHeight
-    },
-    "confirmed"
-  );
-  if (confirmation.value.err) {
-    throw new Error(
-      `Platform fee transaction failed on-chain: ${JSON.stringify(confirmation.value.err)}. ` +
-        `Solscan: https://solscan.io/tx/${signature}`
-    );
-  }
-
+  const signature = bs58.encode(transaction.signature!);
+  await broadcastSolanaLaunch(connection, transaction.serialize(), "The platform fee");
+  await confirmSolanaTransaction(signature, "The platform fee");
   return { signature, url: `https://solscan.io/tx/${signature}` };
 }
 
@@ -472,7 +470,7 @@ async function sendPumpFunSdkCreateRequest(
   }
 
   const { getBuyTokenAmountFromSolAmount, OnlinePumpSdk, PumpSdk } = await loadPumpSdk();
-  const connection = new Connection(config.SOLANA_RPC_URL, "confirmed");
+  const connection = solanaConnection();
   const onlineSdk = new OnlinePumpSdk(connection);
   const sdk = new PumpSdk();
   const global = await onlineSdk.fetchGlobal();
@@ -486,7 +484,7 @@ async function sendPumpFunSdkCreateRequest(
     amount: solAmount
   });
 
-  const createInstructions = (proposal.pumpfunCashback ?? config.PUMPFUN_CASHBACK)
+  const createInstructions = effectiveCashback(proposal)
     ? await sdk.createV2AndBuyInstructions({
         global,
         mint: mintSigner.publicKey,
@@ -602,11 +600,11 @@ async function configurePumpFunFeeSharingIfEnabled(
   signerKeypair: Keypair,
   mint: PublicKey
 ): Promise<FeeSharingResult> {
-  const shareholders = parsePumpFunFeeShares(proposal, signerKeypair.publicKey);
+  const shareholders = pumpFunFeeRecipients(proposal, signerKeypair.publicKey);
   if (shareholders.length === 0) return {};
 
   const { PumpSdk } = await loadPumpSdk();
-  const connection = new Connection(config.SOLANA_RPC_URL, "confirmed");
+  const connection = solanaConnection();
   const sdk = new PumpSdk();
   const instructions = await sdk.createSharingConfigWithSocialRecipients({
     creator: signerKeypair.publicKey,
@@ -624,68 +622,34 @@ async function configurePumpFunFeeSharingIfEnabled(
   transaction.recentBlockhash = latestBlockhash.blockhash;
   transaction.sign(signerKeypair);
 
-  const signature = await connection.sendRawTransaction(transaction.serialize(), {
-    maxRetries: 3,
-    skipPreflight: false
-  });
-  const confirmation = await connection.confirmTransaction(
-    {
-      signature,
-      blockhash: latestBlockhash.blockhash,
-      lastValidBlockHeight: latestBlockhash.lastValidBlockHeight
-    },
-    "confirmed"
-  );
-  if (confirmation.value.err) {
-    throw new Error(
-      `Pump.fun fee sharing transaction failed on-chain: ${JSON.stringify(confirmation.value.err)}. ` +
-        `Solscan: https://solscan.io/tx/${signature}`
-    );
-  }
-
+  const signature = bs58.encode(transaction.signature!);
+  await broadcastSolanaLaunch(connection, transaction.serialize(), "The fee sharing setup");
+  await confirmSolanaTransaction(signature, "The fee sharing setup");
   return { signature, url: `https://solscan.io/tx/${signature}` };
 }
 
-function validatePumpFunFeeShares(proposal: Proposal, creatorAddress: PublicKey): void {
-  parsePumpFunFeeShares(proposal, creatorAddress);
+/**
+ * Sets up fee sharing for a coin that launched without it going through. Does nothing when it's already set up, which
+ * also covers an earlier try that landed without the bot hearing about it.
+ */
+export async function retryPumpFunFeeSharing(
+  proposal: Proposal,
+  signerSecretKeyBase58: string,
+  mintAddress: string
+): Promise<FeeSharingResult & { alreadySet?: boolean }> {
+  const mint = new PublicKey(mintAddress);
+  const { feeSharingConfigPda } = await loadPumpSdk();
+  if (await accountExists(feeSharingConfigPda(mint).toBase58())) return { alreadySet: true };
+  return configurePumpFunFeeSharingIfEnabled(proposal, Keypair.fromSecretKey(bs58.decode(signerSecretKeyBase58)), mint);
 }
 
-function parsePumpFunFeeShares(
-  proposal: Proposal,
-  creatorAddress: PublicKey
-): Array<{ address: PublicKey; shareBps: number }> {
-  const raw = (proposal.pumpfunFeeShares ?? config.PUMPFUN_FEE_SHARES).trim();
-  if (!raw) return [];
-
-  const shares = raw.split(",").map((part) => {
-    let [addressText, bpsText] = part.split(":").map((value) => value?.trim());
-    if (!addressText || !bpsText) {
-      throw new NonRetryableLaunchError(
-        "PUMPFUN_FEE_SHARES must use address:bps pairs, for example ADDRESS1:8000,ADDRESS2:2000."
-      );
-    }
-    if (addressText.toLowerCase() === "creator") {
-      addressText = creatorAddress.toBase58();
-    }
-
-    const shareBps = Number(bpsText);
-    if (!Number.isInteger(shareBps) || shareBps <= 0) {
-      throw new NonRetryableLaunchError(`Invalid Pump.fun fee share bps for ${addressText}: ${bpsText}.`);
-    }
-
-    try {
-      return { address: new PublicKey(addressText), shareBps };
-    } catch {
-      throw new NonRetryableLaunchError(`Invalid Pump.fun fee share address: ${addressText}.`);
-    }
-  });
-
-  const total = shares.reduce((sum, share) => sum + share.shareBps, 0);
-  if (total !== 10000) {
-    throw new NonRetryableLaunchError(`PUMPFUN_FEE_SHARES must total 10000 bps. Current total: ${total}.`);
+/** Who gets the coin's creator fees. Checked before launching: Pump.fun would only refuse it once the coin is out. */
+function pumpFunFeeRecipients(proposal: Proposal, creator: PublicKey): Array<{ address: PublicKey; shareBps: number }> {
+  try {
+    return feeRecipients(effectiveFeeShares(proposal), creator);
+  } catch (error) {
+    throw new NonRetryableLaunchError(`The fee sharing on this launch isn't valid: ${errorMessage(error)}`);
   }
-
-  return shares;
 }
 
 async function sendLocalCreateRequest(
@@ -734,7 +698,8 @@ async function sendLocalCreateRequest(
     fetch("https://pumpportal.fun/api/trade-local", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(PUMPPORTAL_TIMEOUT_MS)
     })
   );
 
@@ -754,7 +719,7 @@ async function sendLocalCreateRequest(
   const transaction = VersionedTransaction.deserialize(txBytes);
   transaction.sign([mintSigner, signerKeypair]);
 
-  const connection = new Connection(config.SOLANA_RPC_URL, "confirmed");
+  const connection = solanaConnection();
   await broadcastSolanaLaunch(connection, transaction.serialize(), proposal.id);
   return bs58.encode(transaction.signatures[0]);
 }
@@ -846,7 +811,8 @@ async function sendCreateRequest(
     response = await fetch(`https://pumpportal.fun/api/trade?api-key=${encodeURIComponent(pumpPortalApiKey)}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(PUMPPORTAL_TIMEOUT_MS)
     });
     responseText = await response.text();
   } catch (error) {
@@ -944,7 +910,8 @@ export async function probePumpPortalLocalCreate(
   const response = await fetch("https://pumpportal.fun/api/trade-local", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(PUMPPORTAL_TIMEOUT_MS)
   });
   const contentType = response.headers.get("content-type") ?? "";
   const detail = contentType.includes("application/json")
@@ -963,7 +930,7 @@ async function getMintKeypair(proposal: Proposal): Promise<MintKeypair> {
   if (proposal.customCaPattern) return reserveCustomMint(proposal);
 
   const suffix = mintSuffixForLaunchpad(proposal).trim();
-  if (suffix) {
+  while (suffix) {
     const mint = await consumeVanityMint(suffix, proposal.id);
     if (!mint) {
       throw new Error(
@@ -971,13 +938,19 @@ async function getMintKeypair(proposal: Proposal): Promise<MintKeypair> {
           "Start the vanity worker for this suffix, wait for /launchcheck to show mints ready, then launch again."
       );
     }
-    if (!mint.address.endsWith(suffix)) {
-      await releaseVanityMint(mint.id);
-      throw new Error(`Prepared vanity mint ${mint.address} does not end with exact suffix "${suffix}".`);
+    let secretKeyBase58: string;
+    try {
+      if (!mint.address.endsWith(suffix)) throw new Error(`it doesn't end with "${suffix}"`);
+      secretKeyBase58 = readPoolMintSecret(mint.secretKeyBase58);
+    } catch (error) {
+      // Back in the pool it would be the next one taken again, and stop every launch.
+      console.error(`[launch:${proposal.id}] skipping vanity mint ${mint.address}: ${errorMessage(error)}`);
+      await quarantineVanityMint(mint.id);
+      continue;
     }
 
     return {
-      secretKeyBase58: mint.secretKeyBase58,
+      secretKeyBase58,
       address: mint.address,
       source: "pool",
       poolId: mint.id
@@ -1042,6 +1015,19 @@ async function releaseMint(mint: MintKeypair): Promise<void> {
   if (mint.customProposalId) await releaseCustomCaOrder(mint.customProposalId);
 }
 
+/**
+ * Settles pool mints that a stopped bot left reserved. One whose coin exists is used up; the rest go back in the pool.
+ * They were reserved over half an hour ago, long past the point where a transaction sent back then could still land.
+ */
+export async function recoverAbandonedMints(): Promise<number> {
+  const mints = await listAbandonedVanityMints();
+  for (const mint of mints) {
+    if (await accountExists(mint.address)) await markVanityMintUsed(mint.id);
+    else await releaseVanityMint(mint.id);
+  }
+  return mints.length;
+}
+
 function mintSuffixForLaunchpad(proposal: Proposal): string {
   if (proposal.launchpad === "pumpfun") return config.PUMP_MINT_SUFFIX;
   if (proposal.launchpad === "bonk") return config.BONK_MINT_SUFFIX;
@@ -1088,7 +1074,8 @@ async function uploadBonkMetadata(proposal: Proposal): Promise<string> {
 
   const imageResponse = await fetch("https://nft-storage.letsbonk22.workers.dev/upload/img", {
     method: "POST",
-    body: imageFormData
+    body: imageFormData,
+    signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS)
   });
   const imageUri = await imageResponse.text();
   if (!imageResponse.ok || !imageUri) {
@@ -1107,7 +1094,8 @@ async function uploadBonkMetadata(proposal: Proposal): Promise<string> {
       website: proposal.website,
       telegram: proposal.telegram,
       twitter: proposal.twitter
-    })
+    }),
+    signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS)
   });
 
   const metadataUri = await metadataResponse.text();
@@ -1133,7 +1121,8 @@ async function uploadBlobToPinata(file: File): Promise<string> {
     fetch("https://uploads.pinata.cloud/v3/files", {
       method: "POST",
       headers: { Authorization: `Bearer ${config.PINATA_JWT}` },
-      body: formData
+      body: formData,
+      signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS)
     })
   );
 

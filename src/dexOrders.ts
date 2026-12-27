@@ -72,13 +72,21 @@ export function listingImageProblem(kind: "icon" | "header", width: number, heig
 /**
  * The status of a token's newest "tokenProfile" order from DexScreener's public orders API
  * (GET /orders/v1/solana/{token}), such as "processing", "approved" or "rejected". Undefined when it has none.
+ *
+ * With `paidSince`, orders paid before then don't count, so an old rejection isn't taken for a new order's. An approved
+ * profile always counts: the token has one, whichever order it came from.
  */
-export function profileOrderStatus(body: unknown): string | undefined {
+export function profileOrderStatus(body: unknown, paidSince?: Date): string | undefined {
   const orders = Array.isArray(body) ? body : (body as { orders?: unknown } | null)?.orders;
   if (!Array.isArray(orders)) return undefined;
-  const newest = orders
+  const profiles = orders
     .filter((order): order is { status?: unknown; paymentTimestamp?: unknown } => (order as { type?: unknown })?.type === "tokenProfile")
-    .sort((a, b) => Number(b.paymentTimestamp ?? 0) - Number(a.paymentTimestamp ?? 0))[0];
+    .sort((a, b) => Number(b.paymentTimestamp ?? 0) - Number(a.paymentTimestamp ?? 0));
+  if (paidSince && profiles.some((order) => order.status === "approved")) return "approved";
+  const newest = profiles.find((order) => {
+    const paidAt = Number(order.paymentTimestamp ?? NaN);
+    return !paidSince || !Number.isFinite(paidAt) || paidAt >= paidSince.getTime();
+  });
   return typeof newest?.status === "string" ? newest.status : undefined;
 }
 

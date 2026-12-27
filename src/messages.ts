@@ -1,5 +1,8 @@
 import type { InlineKeyboardButton } from "telegraf/types";
 import { config } from "./config.js";
+import { NO_FEE_SHARES } from "./feeShares.js";
+import { effectiveCashback, effectiveFeeShares } from "./launchSettings.js";
+import { ROBINHOOD_EXPLORER_URL } from "./launchpads/robinhoodChain.js";
 import { evmNativeSymbol, isEvmLaunchpad, type CoinIdeaInput, type LaunchResult, type Proposal } from "./types.js";
 
 export const telegramReplyOptions = {
@@ -77,10 +80,10 @@ export function proposalMessage(proposal: Proposal, heading = "New Coin Idea"): 
         }</b> of every trade`
       : undefined,
     proposal.launchpad === "pumpfun"
-      ? `&#127873; Cashback: <b>${proposal.pumpfunCashback ? "Enabled" : "Off"}</b>`
+      ? `&#127873; Cashback: <b>${effectiveCashback(proposal) ? "Enabled" : "Off"}</b>`
       : undefined,
     proposal.launchpad === "pumpfun"
-      ? `&#129309; Fee Share: <b>${feeShareLabel(proposal.pumpfunFeeShares)}</b>`
+      ? `&#129309; Fee Share: <b>${feeShareLabel(proposal)}</b>`
       : undefined,
     proposal.customCaPattern
       ? `&#129689; Custom CA: <b>${proposal.customCaPosition === "start" ? "starts" : "ends"} with ${escapeHtml(
@@ -138,7 +141,7 @@ export function proposalKeyboard(proposal: Proposal, options: { apiLaunch?: bool
 
   if (proposal.launchpad === "pumpfun" && proposal.status !== "launched" && proposal.status !== "rejected") {
     rows.push([
-      { text: proposal.pumpfunCashback ? "Cashback: On" : "Cashback: Off", callback_data: `cashback_toggle:${proposal.id}` },
+      { text: effectiveCashback(proposal) ? "Cashback: On" : "Cashback: Off", callback_data: `cashback_toggle:${proposal.id}` },
       { text: "Fees", callback_data: `fees_menu:${proposal.id}` }
     ]);
   }
@@ -169,6 +172,7 @@ export function commandHelpMessage(): string {
     "<code>/cashback &lt;id&gt; on|off</code> - set Pump.fun cashback (creator: until approval)",
     "<code>/setfees &lt;id&gt; none|creator|wallet:bps,...</code> - set Pump.fun fee sharing (creator: until approval)",
     "<code>/feesettings &lt;id&gt;</code> - show Pump.fun fee settings",
+    "<code>/retryfees &lt;id&gt;</code> - set up fee sharing again after a launch where it failed",
     "<code>/launchcheck</code> - check production readiness",
     "<code>/status</code> - configured admins: uptime, active launches, recent launch attempts",
     "<code>/groupwallet</code> - create/show group wallet",
@@ -220,13 +224,18 @@ export function launchUnconfirmedMessage(proposalId: number, sent: { explorerUrl
     .join("\n");
 }
 
-export function launchMessage(result: LaunchResult): string {
+/** `proposalId`: the idea it launched, to point at the command that retries its fee sharing. */
+export function launchMessage(result: LaunchResult, proposalId?: number): string {
   const links = result.mint ? launchLinks(result.mint, result.launchpad) : [];
 
   return [
     result.dryRun ? `&#129514; <b>${escapeHtml(result.message)}</b>` : `&#9673; ${escapeHtml(result.message)}`,
     result.feeSharingUrl ? `&#129309; Fee Share: <a href="${escapeAttr(result.feeSharingUrl)}">Locked</a>` : undefined,
-    result.feeSharingError ? `&#9888; Fee Share: ${escapeHtml(result.feeSharingError)}` : undefined,
+    result.feeSharingError
+      ? `&#9888; Fee Share isn't set up: ${escapeHtml(result.feeSharingError)}${
+          proposalId === undefined ? "" : ` Try it again with <code>/retryfees ${proposalId}</code>.`
+        }`
+      : undefined,
     result.platformFeeUrl ? `&#128188; Platform Fee: <a href="${escapeAttr(result.platformFeeUrl)}">Paid</a>` : undefined,
     result.platformFeeError ? `&#9888; Platform Fee: ${escapeHtml(result.platformFeeError)}` : undefined,
     result.mint ? `&#129689; CA: <code>${escapeHtml(result.mint)}</code>` : undefined,
@@ -246,7 +255,14 @@ export function launchKeyboard(result: LaunchResult): InlineKeyboardButton[][] |
   return rows;
 }
 
-function explorerName(launchpad: LaunchResult["launchpad"]): string {
+/** Where a transaction can be looked up: Solscan only knows Solana. */
+export function explorerTxUrl(launchpad: string, signature: string): string {
+  if (launchpad === "robinhood") return `${ROBINHOOD_EXPLORER_URL}/tx/${signature}`;
+  if (launchpad === "elysium") return `${config.ELYSIUM_EXPLORER_URL}/tx/${signature}`;
+  return `https://solscan.io/tx/${signature}`;
+}
+
+export function explorerName(launchpad: string): string {
   if (launchpad === "robinhood") return "Blockscout";
   if (launchpad === "elysium") return "Explorer";
   return "Solscan";
@@ -355,8 +371,10 @@ function launchpadName(launchpad: Proposal["launchpad"]): string {
   return "Pump.fun";
 }
 
-function feeShareLabel(value: string | undefined): string {
-  if (!value) return "None";
+/** An idea's fee sharing as it will launch, as HTML. */
+export function feeShareLabel(idea: Pick<CoinIdeaInput, "pumpfunFeeShares">): string {
+  const value = effectiveFeeShares(idea);
+  if (!value || value === NO_FEE_SHARES) return "None";
   const parts = value.split(",").map((part) => {
     const [wallet, bpsText] = part.split(":");
     const bps = Number(bpsText);
