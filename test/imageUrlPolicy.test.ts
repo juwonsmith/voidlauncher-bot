@@ -54,12 +54,16 @@ describe("blockedImageUrlReason", () => {
 describe("isPrivateAddress: what a hostname resolves to", () => {
   it("catches a public name pointing at a private address", () => {
     assert.equal(isPrivateAddress("10.1.2.3"), true);
+    assert.equal(isPrivateAddress("192.0.0.170"), true);
+    assert.equal(isPrivateAddress("192.0.2.1"), true);
     assert.equal(isPrivateAddress("127.0.0.1"), true);
     assert.equal(isPrivateAddress("::1"), true);
     assert.equal(isPrivateAddress("::ffff:192.168.0.1"), true);
   });
   it("passes public addresses", () => {
     assert.equal(isPrivateAddress("93.184.216.34"), false);
+    // i0.wp.com, where WordPress serves images from.
+    assert.equal(isPrivateAddress("192.0.77.2"), false);
     assert.equal(isPrivateAddress("2606:4700:4700::1111"), false);
     assert.equal(isPrivateAddress("::ffff:8.8.8.8"), false);
     assert.equal(isPrivateAddress("64:ff9b::808:808"), false);

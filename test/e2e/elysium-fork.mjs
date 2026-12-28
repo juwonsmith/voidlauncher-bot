@@ -51,7 +51,8 @@ const { PGLiteSocketServer } = await fromPgTest("@electric-sql/pglite-socket/dis
 const DIST = path.join(BOT_DIR, process.env.E2E_DIST ?? "dist");
 
 const FORK_URL = process.env.ELYSIUM_FORK_URL ?? "https://rpc.elysium.kinetiq.xyz";
-const FACTORY = getAddress(process.env.ELYSIUM_FACTORY ?? "0x9A5b6E0F7a2b7d98b8B55130961ebb45a0Bc13db");
+const FIRST_FACTORY = "0x9A5b6E0F7a2b7d98b8B55130961ebb45a0Bc13db";
+const FACTORY = getAddress(process.env.ELYSIUM_FACTORY ?? FIRST_FACTORY);
 const ROUTER = getAddress(process.env.ELYSIUM_ROUTER ?? "0x4a0Ac4527dBFC44f9d2E85b9E63b3c211De37cA6");
 const POOL_MANAGER = getAddress("0xE2e105d3F7209A9DA11f83cCf3E7398a753823F1");
 const USDC = getAddress("0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65");
@@ -606,7 +607,9 @@ await scenario("trading through the router", async () => {
   });
   check("an early buy goes through", (await tokenBalance(hypeCoin, trader.address)) > 0n);
   const creatorAfterSnipe = await read(vault, vaultAbi, "creatorBalance", [id]);
-  check("the sniper tax goes to the creator", creatorAfterSnipe > parseEther("0.004"), formatEther(creatorAfterSnipe));
+  // Up to 30% of the 0.2 HYPE. The first deployment paid it to the creator; later ones pay it to the protocol.
+  const taxed = FACTORY === FIRST_FACTORY ? creatorAfterSnipe : await read(vault, vaultAbi, "protocolBalance", [zeroAddress]);
+  check(`the sniper tax goes to the ${FACTORY === FIRST_FACTORY ? "creator" : "protocol"}`, taxed > parseEther("0.004"), formatEther(taxed));
 
   await warp(61);
   const fee = await read(hook, hookAbi, "currentFeeBps", [id, true]);
@@ -728,7 +731,12 @@ await scenario("an RPC outage after the HYPE swap", async () => {
   };
   const result = await launch(id);
   outage = () => undefined;
-  check("the group is told about the swap", /stopped after the bot swapped 0\.05 HYPE for USDC/.test(plain(result.refused ?? "")), plain(result.refused ?? result.done));
+  // On a slow run the outage starts before the swap's receipt is there, and then the bot says it couldn't confirm it.
+  check(
+    "the group is told about the swap",
+    /stopped after the bot swapped 0\.05 HYPE for USDC|swap before it was sent but couldn't be confirmed/.test(plain(result.refused ?? "")),
+    plain(result.refused ?? result.done)
+  );
   await sleep(12_000);
   check("the bot doesn't swap again", (await sentBy(groupWallet)) - before === 1, String((await sentBy(groupWallet)) - before));
 });

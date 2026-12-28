@@ -126,6 +126,12 @@ export function elysiumFactory(): Hex {
   return getAddress(config.ELYSIUM_FACTORY);
 }
 
+/** The factory launches go through, then any from before a redeploy: coins launched there still earn fees. */
+export function elysiumFactories(): Hex[] {
+  const old = config.ELYSIUM_OLD_FACTORIES.split(",").map((value) => value.trim()).filter((value) => isAddress(value));
+  return [...new Set([elysiumFactory(), ...old.map((value) => getAddress(value))])];
+}
+
 export function elysiumRouter(): Hex {
   if (!isAddress(config.ELYSIUM_ROUTER)) throw new Error("Elysium launches are off: ELYSIUM_ROUTER is not set.");
   return getAddress(config.ELYSIUM_ROUTER);

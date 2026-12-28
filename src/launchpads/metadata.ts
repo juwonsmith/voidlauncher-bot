@@ -4,6 +4,8 @@ import { validateImageFile } from "../imageValidation.js";
 import type { Proposal } from "../types.js";
 
 const UPLOAD_TIMEOUT_MS = 60_000;
+/** No new attempt starts after this long. */
+const RETRY_BUDGET_MS = 90_000;
 
 interface PinataResponse {
   data?: {
@@ -81,6 +83,7 @@ async function uploadBlobToPinata(file: File): Promise<string> {
 }
 
 async function retryFetch(label: string, run: () => Promise<Response>, attempts = 5): Promise<Response> {
+  const startedAt = Date.now();
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -95,10 +98,12 @@ async function retryFetch(label: string, run: () => Promise<Response>, attempts 
       console.warn(`[retry] ${label} failed. Attempt ${attempt}/${attempts}: ${errorMessage(error)}`);
     }
 
+    // Launches run one at a time, so a service that keeps hanging would hold up everyone's.
+    if (Date.now() - startedAt > RETRY_BUDGET_MS) break;
     await delay(750 * attempt);
   }
 
-  throw new Error(`${label} failed after ${attempts} attempts: ${errorMessage(lastError)}`);
+  throw new Error(`${label} kept failing: ${errorMessage(lastError)}`);
 }
 
 function isRetryableStatus(status: number): boolean {

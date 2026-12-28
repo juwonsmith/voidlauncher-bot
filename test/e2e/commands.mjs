@@ -671,7 +671,7 @@ await scenario("help and small commands, in DMs and groups", async () => {
     await expectReply(`/commands answers ${label}`, from, chatId, "/commands", "<b>Commands</b>");
     await expectReply(`/customca answers ${label}`, from, chatId, "/customca", "<b>Custom CA</b>");
   }
-  await expectReply("/dexpaid says Dex paid is off", U.admin, A, "/dexpaid", "aren't turned on");
+  await expectReply("/dexpay says Dex paid is off", U.admin, A, "/dexpay", "aren't turned on");
   await expectReply("/dexstatus with no token shows its usage", U.member, A, "/dexstatus", "Usage");
   await expectReply("/dexstatus says DexScreener can't be reached when it can't", U.member, A, `/dexstatus ${FEE_WALLET}`, "couldn't be reached");
   await expectAnswer("an old Dex paid button gets an answer", U.admin, A, `dexpaid:cancel:description:${U.admin}`, "This order has ended");

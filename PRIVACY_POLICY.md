@@ -18,7 +18,7 @@ When you use VoidLauncher, the bot may collect and store:
 - Encrypted private keys for bot-created group or personal launch wallets, if wallet features are enabled.
 - API keys that PumpPortal issues for group launch wallets, stored encrypted.
 - Unfinished `/idea` drafts, kept for up to a day so a restart does not lose them.
-- "Dex paid" orders placed with `/dexpaid`: the token, its description, images and links, the payment and its status.
+- "Dex paid" orders placed with `/dexpay`: the token, its description, images and links, the payment and its status.
 - Transaction signatures, token contract addresses, launch metadata URLs, and related public blockchain data.
 - Bot logs needed for debugging, abuse prevention, uptime, and launch troubleshooting. They record the chat and user ID, the type of update and the name of a command, not the text of messages.
 

@@ -38,6 +38,27 @@ export function isRetryableLaunchJobError(error: unknown): boolean {
   return isTransientNetworkError(error) || /fetch failed|timeout|ECONNRESET|(?<![\d.,])(429|500|502|503|504)(?![\d.,]*\d)/i.test(message);
 }
 
+/**
+ * Runs a launch and records it if it fails. Recording can fail too, and that error must never replace the launch's own:
+ * a database timeout reads as "try again", and would launch a second time after the first one was sent.
+ */
+export async function recordingFailure<T>(
+  launch: () => Promise<T>,
+  record: (error: unknown) => Promise<unknown>,
+  onRecordError: (error: unknown) => void
+): Promise<T> {
+  try {
+    return await launch();
+  } catch (error) {
+    try {
+      await record(error);
+    } catch (recordError) {
+      onRecordError(recordError);
+    }
+    throw error;
+  }
+}
+
 export function isTransientNetworkError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /timeout|timed out|aborted|ECONNRESET|ENOTFOUND|fetch failed|Connect Timeout/i.test(message);

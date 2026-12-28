@@ -1,11 +1,21 @@
 // Fee claims for Elysium launch wallets. The launchpad's FeeVault books every coin's creator fee (and the sniper tax)
 // to the launch wallet, and holder rewards to whoever holds the coin, including the launch wallet's dev-buy coins.
 // Both are paid in the coin's paired asset (HYPE, USDC, or any token), so amounts are grouped by that asset.
-import { encodeFunctionData, getAddress, isAddress, parseEventLogs, type Hex, type TransactionReceipt } from "viem";
+import {
+  BaseError,
+  HttpRequestError,
+  TimeoutError,
+  encodeFunctionData,
+  getAddress,
+  isAddress,
+  parseEventLogs,
+  type Hex,
+  type TransactionReceipt
+} from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   elysiumEnabled,
-  elysiumFactory,
+  elysiumFactories,
   elysiumPublicClient,
   elysiumTxUrl,
   elysiumWalletClient,
@@ -25,14 +35,22 @@ export interface ElysiumFeeSource {
   holder: bigint;
 }
 
-export interface ElysiumFeePlan {
-  wallet: Hex;
+/** What can be claimed from one deployment of the launchpad. */
+export interface ElysiumVaultPlan {
   vault: Hex;
   /** Launch pools whose creator fees belong to this wallet and are above zero. */
   creatorPools: Hex[];
   /** Launch tokens where this wallet has unclaimed holder rewards. */
   holderTokens: Hex[];
+}
+
+export interface ElysiumFeePlan {
+  wallet: Hex;
+  /** The current launchpad's vault first, then those from before a redeploy. */
+  vaults: ElysiumVaultPlan[];
   sources: ElysiumFeeSource[];
+  /** Coins that couldn't be checked, usually because their paired token is broken. The rest can still be claimed. */
+  unreadable: Hex[];
 }
 
 const HOLDER_BATCH = 100;
@@ -44,8 +62,7 @@ const HOLDER_BATCH = 100;
 export async function planElysiumFeeClaims(walletAddress: string, tokens: string[], otherTokens: string[] = []): Promise<ElysiumFeePlan> {
   const client = elysiumPublicClient();
   const wallet = getAddress(walletAddress);
-  const vault = await client.readContract({ address: elysiumFactory(), abi: factoryAbi, functionName: "vault" });
-  const plan: ElysiumFeePlan = { wallet, vault, creatorPools: [], holderTokens: [], sources: [] };
+  const plan: ElysiumFeePlan = { wallet, vaults: [], sources: [], unreadable: [] };
   const addresses = (list: string[]) => list.filter((token) => isAddress(token)).map((token) => getAddress(token));
   const launched = new Set(addresses(tokens));
   const all = [...new Set([...launched, ...addresses(otherTokens)])];
@@ -62,35 +79,64 @@ export async function planElysiumFeeClaims(walletAddress: string, tokens: string
     return source;
   };
 
-  const pending: bigint[] = [];
-  for (let start = 0; start < all.length; start += HOLDER_BATCH) {
-    const args = [wallet, all.slice(start, start + HOLDER_BATCH)] as const;
-    pending.push(...(await client.readContract({ address: vault, abi: vaultAbi, functionName: "pendingHolder", args })));
-  }
-  for (const [index, token] of all.entries()) {
-    if (!launched.has(token) && pending[index] === 0n) continue;
-    const key = await client.readContract({ address: elysiumFactory(), abi: factoryAbi, functionName: "poolKeyOf", args: [token] });
-    const poolId = poolIdOf(key);
-    const [, quote, creator] = await client.readContract({ address: vault, abi: vaultAbi, functionName: "pools", args: [poolId] });
+  for (const factory of elysiumFactories()) {
+    const vault = await client.readContract({ address: factory, abi: factoryAbi, functionName: "vault" });
+    const vaultPlan: ElysiumVaultPlan = { vault, creatorPools: [], holderTokens: [] };
+    plan.vaults.push(vaultPlan);
 
-    if (creator === wallet) {
-      const owed = await client.readContract({ address: vault, abi: vaultAbi, functionName: "creatorBalance", args: [poolId] });
-      if (owed > 0n) {
-        plan.creatorPools.push(poolId);
-        (await sourceFor(quote)).creator += owed;
-      }
+    const pending: bigint[] = [];
+    for (let start = 0; start < all.length; start += HOLDER_BATCH) {
+      const args = [wallet, all.slice(start, start + HOLDER_BATCH)] as const;
+      pending.push(...(await client.readContract({ address: vault, abi: vaultAbi, functionName: "pendingHolder", args })));
     }
-    if (pending[index] > 0n) {
-      plan.holderTokens.push(token);
-      (await sourceFor(quote)).holder += pending[index];
+    for (const [index, token] of all.entries()) {
+      if (!launched.has(token) && pending[index] === 0n) continue;
+      try {
+        const key = await client.readContract({ address: factory, abi: factoryAbi, functionName: "poolKeyOf", args: [token] });
+        const poolId = poolIdOf(key);
+        const [poolToken, quote, creator] = await client.readContract({ address: vault, abi: vaultAbi, functionName: "pools", args: [poolId] });
+        if (poolToken !== token) continue; // launched through another deployment
+        const owed =
+          creator === wallet
+            ? await client.readContract({ address: vault, abi: vaultAbi, functionName: "creatorBalance", args: [poolId] })
+            : 0n;
+        if (owed === 0n && pending[index] === 0n) continue;
+
+        // Asks the paired token itself, which anyone can have written, so it comes before anything is added to the plan.
+        const source = await sourceFor(quote);
+        if (owed > 0n) {
+          vaultPlan.creatorPools.push(poolId);
+          source.creator += owed;
+        }
+        if (pending[index] > 0n) {
+          vaultPlan.holderTokens.push(token);
+          source.holder += pending[index];
+        }
+      } catch (error) {
+        if (isRpcTrouble(error)) throw error;
+        plan.unreadable.push(token);
+      }
     }
   }
   plan.sources = [...bySource.values()];
   return plan;
 }
 
+/** The RPC didn't answer, which says nothing about the coin that was being read. */
+function isRpcTrouble(error: unknown): boolean {
+  return error instanceof BaseError && error.walk((cause) => cause instanceof HttpRequestError || cause instanceof TimeoutError) !== null;
+}
+
+/** Names the coins that were left out, or undefined if none were. */
+export function unreadableCoinsText({ unreadable }: ElysiumFeePlan): string | undefined {
+  if (unreadable.length === 0) return undefined;
+  const names = unreadable.slice(0, 3).map((token) => `${token.slice(0, 6)}...${token.slice(-4)}`);
+  const more = unreadable.length > names.length ? ` and ${unreadable.length - names.length} more` : "";
+  return `Couldn't check the fees of ${names.join(", ")}${more}: the paired token doesn't answer as it should.`;
+}
+
 export function elysiumPlanHasFees(plan: ElysiumFeePlan): boolean {
-  return plan.creatorPools.length > 0 || plan.holderTokens.length > 0;
+  return plan.vaults.some((vault) => vault.creatorPools.length > 0 || vault.holderTokens.length > 0);
 }
 
 /**
@@ -106,14 +152,14 @@ export async function claimElysiumFees(privateKey: Hex, plan: ElysiumFeePlan): P
   const client = elysiumPublicClient();
   const sender = { publicClient: client, walletClient: elysiumWalletClient(account), txUrl: elysiumTxUrl };
 
-  const claimAll = async (label: string, launchpad: FeeLaunchpad, functionName: "claimCreator" | "claimHolder", ids: Hex[]) => {
+  const claimAll = async (vault: Hex, label: string, launchpad: FeeLaunchpad, functionName: "claimCreator" | "claimHolder", ids: Hex[]) => {
     const claim = async (batch: Hex[]) => {
       const data = encodeFunctionData({ abi: vaultAbi, functionName, args: [batch] });
       // Simulated first, so a claim that can't work costs no gas.
-      await client.call({ account, to: plan.vault, data });
-      const receipt = await sendEvmTransaction(sender, { to: plan.vault, data });
+      await client.call({ account, to: vault, data });
+      const receipt = await sendEvmTransaction(sender, { to: vault, data });
       if (receipt.status !== "success") throw new Error(`the claim reverted on-chain: ${elysiumTxUrl(receipt.transactionHash)}`);
-      for (const [quote, amount] of claimedAmounts(receipt, plan.vault)) {
+      for (const [quote, amount] of claimedAmounts(receipt, vault)) {
         const asset = await tokenInfo(client, quote);
         run.claims.push({ launchpad, amount, tx: receipt.transactionHash, symbol: asset.symbol, decimals: asset.decimals });
       }
@@ -139,8 +185,10 @@ export async function claimElysiumFees(privateKey: Hex, plan: ElysiumFeePlan): P
     }
   };
 
-  if (plan.creatorPools.length > 0) await claimAll("Elysium creator fees", "elysium", "claimCreator", plan.creatorPools);
-  if (plan.holderTokens.length > 0) await claimAll("Elysium holder rewards", "elysium-rewards", "claimHolder", plan.holderTokens);
+  for (const { vault, creatorPools, holderTokens } of plan.vaults) {
+    if (creatorPools.length > 0) await claimAll(vault, "Elysium creator fees", "elysium", "claimCreator", creatorPools);
+    if (holderTokens.length > 0) await claimAll(vault, "Elysium holder rewards", "elysium-rewards", "claimHolder", holderTokens);
+  }
   return run;
 }
 

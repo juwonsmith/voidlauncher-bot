@@ -1,4 +1,4 @@
-// /dexpaid: a group buys DexScreener's Enhanced Token Info for a Solana token, what traders call "Dex paid": the token's
+// /dexpay: a group buys DexScreener's Enhanced Token Info for a Solana token, what traders call "Dex paid": the token's
 // logo, banner, description and links on its DexScreener page. Bags takes the order and builds the payment, the group's
 // launch wallet pays it once the bot has checked it (dexOrders.ts), and the bot follows the order until DexScreener
 // approves or rejects it, telling the group. Group admins only, in their group, and only with DEX_ORDERS_ENABLED.
@@ -117,7 +117,7 @@ export function dexPaymentsInFlight(): number {
 export function registerDexPaid(bot: Telegraf, helpers: DexPaidHelpers): void {
   telegram = bot.telegram;
 
-  bot.command("dexpaid", (ctx) => startOrder(ctx, ctx.message.text, helpers));
+  bot.command("dexpay", (ctx) => startOrder(ctx, ctx.message.text, helpers));
   bot.command("dexstatus", (ctx) => helpers.inBackground(ctx, "dex_status_failed", () => replyStatus(ctx, ctx.message.text)));
 
   bot.on("text", async (ctx, next) => {
@@ -165,12 +165,12 @@ export function registerDexPaid(bot: Telegraf, helpers: DexPaidHelpers): void {
 async function startOrder(ctx: Context, text: string, helpers: DexPaidHelpers): Promise<void> {
   if (!config.DEX_ORDERS_ENABLED) return void (await ctx.reply("Dex paid orders aren't turned on for this bot."));
   if (ctx.chat?.type !== "group" && ctx.chat?.type !== "supergroup") {
-    return void (await ctx.reply("Use /dexpaid in your group: the group's launch wallet pays for it."));
+    return void (await ctx.reply("Use /dexpay in your group: the group's launch wallet pays for it."));
   }
   if (!(await helpers.isBotAdmin(ctx))) return void (await ctx.reply("Admin command only."));
   const token = text.trim().split(/\s+/)[1] ?? "";
   if (!isSolanaAddress(token)) {
-    return void (await ctx.reply("Usage: <code>/dexpaid &lt;token address&gt;</code>, for a Solana token.", telegramReplyOptions));
+    return void (await ctx.reply("Usage: <code>/dexpay &lt;token address&gt;</code>, for a Solana token.", telegramReplyOptions));
   }
   const chatId = String(ctx.chat.id);
   const userId = ctx.from?.id;
@@ -327,7 +327,7 @@ async function onButton(
 ): Promise<void> {
   if (ctx.from?.id !== ownerId) return helpers.safeAnswerCallback(ctx, "Only the admin who started this order can use these buttons.");
   const draft = drafts.get(draftKey(String(ctx.chat?.id), ownerId));
-  if (!draft || expired(draft)) return helpers.safeAnswerCallback(ctx, "This order has ended. Start again with /dexpaid.");
+  if (!draft || expired(draft)) return helpers.safeAnswerCallback(ctx, "This order has ended. Start again with /dexpay.");
   if (draft.step !== step) return helpers.safeAnswerCallback(ctx, "That step is already done.");
 
   if (action === "cancel") {
@@ -621,7 +621,7 @@ async function checkOrder(entry: { order: DexOrderRecord; submitTries: number })
     if (status?.confirmationStatus !== "confirmed" && status?.confirmationStatus !== "finalized") {
       if (status === null && (await currentBlockHeight()) > order.lastValidBlockHeight) {
         await finish(order, "failed", "never landed");
-        await notify(order, `The Dex paid payment for <code>${escapeHtml(order.tokenAddress)}</code> never landed, so nothing was paid. Start again with /dexpaid.`);
+        await notify(order, `The Dex paid payment for <code>${escapeHtml(order.tokenAddress)}</code> never landed, so nothing was paid. Start again with /dexpay.`);
       }
       return;
     }

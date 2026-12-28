@@ -224,7 +224,7 @@ function push(update) {
   queue.push({ update_id: nextUpdateId++, ...update });
   flushPoll();
 }
-function sendText(from, chatId, text, { senderChat } = {}) {
+function sendText(from, chatId, text, { senderChat, replyTo } = {}) {
   const mark = calls.length;
   const command = text.startsWith("/") ? text.split(/\s+/)[0] : undefined;
   push({
@@ -234,6 +234,7 @@ function sendText(from, chatId, text, { senderChat } = {}) {
       chat: chat(chatId),
       from: senderChat === undefined ? user(from) : standIn(from),
       ...(senderChat === undefined ? {} : { sender_chat: chat(senderChat) }),
+      ...(replyTo === undefined ? {} : { reply_to_message: { message_id: replyTo, date: now(), chat: chat(chatId), text: "prompt" } }),
       text,
       ...(command ? { entities: [{ type: "bot_command", offset: 0, length: command.length }] } : {})
     }
@@ -628,6 +629,18 @@ await scenario("anonymous admins and people posting as a channel", async () => {
   await refusedCommand("...or its fees", GROUP_ANONYMOUS_BOT, GROUP_A, "/claimmyfees", policy.PERSONAL_NEEDS_ACCOUNT, asA);
   const card = await say(GROUP_ANONYMOUS_BOT, GROUP_A, `/launchgroup ${anonIdea}`, asA);
   check("an anonymous admin can still launch from their own group's wallet", card.includes("Confirm Launch Spend"), card.slice(0, 80));
+
+  const wizard = await say(GROUP_ANONYMOUS_BOT, GROUP_A, "/idea", asA);
+  check("the wizard tells an anonymous admin why it can't start", wizard.includes("Remain Anonymous"), wizard);
+  // They press Reject as themselves, then write the reason as the group.
+  const rejected = await newIdea(U.member, GROUP_A, "pumpfun", "Anon Reject", "ANRJ");
+  const prompt = await waitFor(tap(U.admin, GROUP_A, `reject_prompt:${rejected}`), messageTo(GROUP_A, "Reply with the reason"), "the rejection prompt");
+  const promptId = prompt.result?.message_id;
+  const byOther = calls.length;
+  sendText(GROUP_ANONYMOUS_BOT, GROUP_A, "not a reply to it", asA);
+  const done = await waitFor(sendText(GROUP_ANONYMOUS_BOT, GROUP_A, "not for us", { ...asA, replyTo: promptId }), messageTo(GROUP_A, `Rejected #${rejected}`), "the anonymous rejection");
+  check("an anonymous admin's reply gives the reason for their rejection", done.payload.text.includes("not for us"), done.payload.text);
+  check("...and only a reply to the prompt does", !calls.slice(byOther).some((c) => c.method === "sendMessage" && String(c.payload.text).includes("not a reply to it")));
 });
 
 await scenario("buttons sent without the message they belong to", async () => {

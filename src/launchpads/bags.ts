@@ -113,12 +113,27 @@ async function sendBagsTransaction(
   }
 }
 
+const BAGS_TIMEOUT_MS = 60_000;
+
+/** The Bags SDK waits forever for an answer. None of these calls sends a transaction, so giving up on one is safe. */
+async function withTimeout<T>(work: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${BAGS_TIMEOUT_MS / 1000}s`)), BAGS_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function callBagsApi<T>(label: string, run: () => Promise<T>): Promise<T> {
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= 5; attempt += 1) {
     try {
-      return await run();
+      return await withTimeout(run());
     } catch (error) {
       lastError = error;
       if (!isRetryableBagsError(error) || attempt === 5) break;

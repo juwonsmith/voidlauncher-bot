@@ -724,6 +724,20 @@ export async function markCustomCaOrderUsed(proposalId: number): Promise<void> {
   await pool.query("UPDATE custom_ca_orders SET status = 'used', used_at = NOW() WHERE proposal_id = $1", [proposalId]);
 }
 
+/**
+ * Makes a custom CA usable again after a launch that may have gone out with it. The caller has checked that its coin
+ * doesn't exist; the wait is there because a transaction sent moments ago could still land.
+ */
+export async function reopenCustomCaOrder(proposalId: number): Promise<boolean> {
+  await databaseReady;
+  const result = await pool.query(
+    `UPDATE custom_ca_orders SET status = 'ready', reserved_at = NULL, used_at = NULL
+     WHERE proposal_id = $1 AND status = 'used' AND used_at < NOW() - INTERVAL '10 minutes' RETURNING proposal_id`,
+    [proposalId]
+  );
+  return Boolean(result.rows[0]);
+}
+
 export async function releaseCustomCaOrder(proposalId: number): Promise<void> {
   await databaseReady;
   await pool.query(
@@ -1332,7 +1346,8 @@ async function withTransaction<T>(run: (client: PoolClient) => Promise<T>): Prom
     await client.query("COMMIT");
     return result;
   } catch (error) {
-    await client.query("ROLLBACK");
+    // On a broken connection this fails too, and the first error is the one that says what happened.
+    await client.query("ROLLBACK").catch(() => undefined);
     throw error;
   } finally {
     client.release();

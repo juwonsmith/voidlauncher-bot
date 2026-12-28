@@ -5,7 +5,7 @@ import { ROBINHOOD_EXPLORER_URL } from "../launchpads/robinhoodChain.js";
 import { escapeHtml } from "../messages.js";
 import { exportWalletSecretBase58, getRobinhoodWalletSecret } from "../wallets.js";
 import { elysiumEnabled, elysiumTxUrl, formatTokenAmount } from "../launchpads/elysium.js";
-import { claimElysiumFees, planElysiumFeeClaims } from "./elysium.js";
+import { claimElysiumFees, planElysiumFeeClaims, unreadableCoinsText } from "./elysium.js";
 import { claimPonsFees, planPonsFeeClaims } from "./robinhood.js";
 import { claimSolanaFees, planSolanaFeeClaims, solanaPlanTotals } from "./solana.js";
 import type { ClaimRun, FeeClaimed, FeeLaunchpad } from "./types.js";
@@ -65,6 +65,12 @@ async function planElysiumWallet(wallet: string) {
   return planElysiumFeeClaims(wallet, await listLaunchedMints(wallet, "elysium"), await listAllLaunchedMints("elysium"));
 }
 
+/** A few of them: a message has only so much room. */
+function uncheckedShares(errors: string[]): string[] {
+  const lines = errors.slice(0, 3).map((error) => `Pump.fun fee sharing couldn't be checked for ${error.slice(0, 200)}`);
+  return errors.length > 3 ? [...lines, `The same goes for ${errors.length - 3} more coins.`] : lines;
+}
+
 /** What each of the scope's launch wallets can claim right now. Read-only. */
 export async function checkCreatorFees(scope: FeeClaimScope): Promise<ChainFeeStatus[]> {
   const statuses: ChainFeeStatus[] = [];
@@ -82,12 +88,15 @@ export async function checkCreatorFees(scope: FeeClaimScope): Promise<ChainFeeSt
         const totals = solanaPlanTotals(plan);
         status.sources.push({ label: "Pump.fun", amount: totals.pumpfun }, { label: "Bags", amount: totals.bags });
         if (plan.bagsError) status.notes.push(`Bags couldn't be checked: ${plan.bagsError}`);
+        status.notes.push(...uncheckedShares(plan.pumpShareErrors));
       } else if (chain === "elysium") {
         const plan = await planElysiumWallet(wallet.address);
         for (const source of plan.sources) {
           const unit = { symbol: source.asset.symbol, decimals: source.asset.decimals };
           status.sources.push({ label: "Creator fees", amount: source.creator, ...unit }, { label: "Holder rewards", amount: source.holder, ...unit });
         }
+        const unreadable = unreadableCoinsText(plan);
+        if (unreadable) status.notes.push(unreadable);
       } else {
         const plan = await planPonsFeeClaims(wallet.address, await listLaunchedMints(wallet.address, "robinhood"));
         status.sources.push({ label: "Pons", amount: plan.amount });
@@ -113,13 +122,14 @@ export async function claimCreatorFees(scope: FeeClaimScope): Promise<ChainClaim
         const { secretKey } = await exportWalletSecretBase58(wallet.scope, wallet.scopeId);
         const plan = await planSolanaFeeClaims(wallet.address, await listLaunchedMints(wallet.address, "pumpfun"));
         if (plan.bagsError) outcome.errors.push(`Bags couldn't be checked: ${plan.bagsError}`);
+        outcome.errors.push(...uncheckedShares(plan.pumpShareErrors));
         run = await claimSolanaFees(secretKey, plan);
       } else if (chain === "elysium") {
         const { privateKey } = await getRobinhoodWalletSecret(scope.kind, wallet.scopeId);
-        run = await claimElysiumFees(
-          privateKey,
-          await planElysiumWallet(wallet.address)
-        );
+        const plan = await planElysiumWallet(wallet.address);
+        const unreadable = unreadableCoinsText(plan);
+        if (unreadable) outcome.errors.push(unreadable);
+        run = await claimElysiumFees(privateKey, plan);
       } else {
         const { privateKey } = await getRobinhoodWalletSecret(scope.kind, wallet.scopeId);
         run = await claimPonsFees(

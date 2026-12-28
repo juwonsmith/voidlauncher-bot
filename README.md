@@ -113,11 +113,11 @@ Network fees come out of the launch wallet, so keep about 0.001 SOL or 0.0005 ET
 Dex paid:
 
 ```text
-/dexpaid <token_address>
+/dexpay <token_address>
 /dexstatus <token_address>
 ```
 
-`/dexpaid` buys DexScreener's Enhanced Token Info for a Solana token (what traders call "Dex paid": the token's logo, banner, description and links on its DexScreener page), paid from the group's Solana launch wallet. Any Solana token works, whether it launched on Pump.fun, Bonk, Bags or elsewhere, as long as it doesn't have a DexScreener profile yet. Only the group's admins can order, in the group.
+`/dexpay` buys DexScreener's Enhanced Token Info for a Solana token (what traders call "Dex paid": the token's logo, banner, description and links on its DexScreener page), paid from the group's Solana launch wallet. Any Solana token works, whether it launched on Pump.fun, Bonk, Bags or elsewhere, as long as it doesn't have a DexScreener profile yet. Only the group's admins can order, in the group.
 
 1. The bot asks for a description, a square logo, a 3:1 banner (like 1500×500) and links. For a coin the group launched through the bot, the description, logo and links are filled in from the launch, so usually only the banner is new. Photos sent in Telegram are put on IPFS through Pinata, so `PINATA_JWT` is needed for those; https links work as they are.
 2. **Get price** asks Bags, which takes the order and builds the payment. Bags quotes the exact price ($300 in November 2026; DexScreener lists the profile at $299). It's paid in **USDC**, so the group wallet needs the price in USDC plus a little SOL for the network fee. USDC goes to the same wallet address as SOL.

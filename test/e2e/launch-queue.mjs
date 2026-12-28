@@ -103,6 +103,10 @@ check("all coins of a launchpad are listed", JSON.stringify(await db.listAllLaun
 
 const custom = await db.createProposal(idea({ customCaPattern: "cat", customCaPosition: "end", customCaFeeSol: 0.1 }), 7, "seven", "-100");
 check("a custom CA order is saved with its idea", (await db.getCustomCaOrder(custom.id))?.status === "pending");
+await db.markCustomCaOrderUsed(custom.id);
+check("a custom CA used moments ago stays used", !(await db.reopenCustomCaOrder(custom.id)) && (await db.getCustomCaOrder(custom.id))?.status === "used");
+await sql("UPDATE custom_ca_orders SET used_at = NOW() - INTERVAL '11 minutes' WHERE proposal_id = $1", [custom.id]);
+check("later it can be used again", (await db.reopenCustomCaOrder(custom.id)) && (await db.getCustomCaOrder(custom.id))?.status === "ready");
 
 await sql("INSERT INTO vanity_mints (suffix, address, secret_key_base58, status, created_at, reserved_at, proposal_id) VALUES ('p','old','s','reserved',NOW(),NOW() - INTERVAL '1 hour',$1), ('p','new','s','reserved',NOW(),NOW(),$1), ('p','busy','s','reserved',NOW(),NOW() - INTERVAL '1 hour',$2)", [id, crashed]);
 const abandoned = await db.listAbandonedVanityMints();

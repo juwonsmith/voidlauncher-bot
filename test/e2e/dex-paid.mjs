@@ -1,4 +1,4 @@
-// End-to-end run of the real bot (dist/index.js) for /dexpaid: a group pays DexScreener for a token's profile through
+// End-to-end run of the real bot (dist/index.js) for /dexpay: a group pays DexScreener for a token's profile through
 // Bags, from its launch wallet. Telegram, Bags, DexScreener and the Solana RPC are all fakes on 127.0.0.1, and the
 // database is a throwaway in-memory Postgres, so DRY_RUN can be off and the real signing path runs without anything
 // reaching a chain. The bot runs from a temp folder, so the repo's .env (production settings) is never loaded.
@@ -386,21 +386,21 @@ await sleep(1500);
 console.log("bot started (DRY_RUN=false, every endpoint a local fake)");
 
 const setCommands = calls.find((c) => c.method === "setMyCommands");
-check("/dexpaid shows up in the command menu once it's turned on", (setCommands?.payload.commands ?? []).some((c) => c.command === "dexpaid"));
+check("/dexpay shows up in the command menu once it's turned on", (setCommands?.payload.commands ?? []).some((c) => c.command === "dexpay"));
 
 await scenario("who can start an order", async () => {
-  check("a plain member can't", (await say(U.member, GROUP, `/dexpaid ${TOKEN.ours}`)) === "Admin command only.");
-  const dm = await say(U.admin, U.admin, `/dexpaid ${TOKEN.ours}`);
-  check("nobody can from a DM: the group's wallet pays", dm.startsWith("Use /dexpaid in your group"), dm);
-  const usage = await say(U.admin, GROUP, "/dexpaid not-a-token");
+  check("a plain member can't", (await say(U.member, GROUP, `/dexpay ${TOKEN.ours}`)) === "Admin command only.");
+  const dm = await say(U.admin, U.admin, `/dexpay ${TOKEN.ours}`);
+  check("nobody can from a DM: the group's wallet pays", dm.startsWith("Use /dexpay in your group"), dm);
+  const usage = await say(U.admin, GROUP, "/dexpay not-a-token");
   check("an address that isn't a Solana token gets the usage", usage.startsWith("Usage"), usage);
-  const paid = await say(U.admin, GROUP, `/dexpaid ${TOKEN.paid}`);
+  const paid = await say(U.admin, GROUP, `/dexpay ${TOKEN.paid}`);
   check("a token that's already Dex paid is refused", paid.includes("already Dex paid"), paid);
 });
 
 let quoteCard;
 await scenario("an order for a coin the group launched", async () => {
-  let mark = sendText(U.admin, GROUP, `/dexpaid ${TOKEN.ours}`);
+  let mark = sendText(U.admin, GROUP, `/dexpay ${TOKEN.ours}`);
   const step1 = await prompt(mark, "Dex paid · 1/4");
   check("the description is filled in from the launch", step1.payload.text.includes("Our community coin") && buttons(step1).includes(`dexpaid:keep:description:${U.admin}`), step1.payload.text);
   check("another admin can't drive someone else's order", (await press(U.owner, GROUP, `dexpaid:keep:description:${U.admin}`)).startsWith("Only the admin who started"));
@@ -474,12 +474,12 @@ await scenario("paying", async () => {
   check("the group hears when DexScreener approves it", live.payload.text.includes(`dexscreener.com/solana/${TOKEN.ours}`), live.payload.text);
   const status = await say(U.member, GROUP, `/dexstatus ${TOKEN.ours}`);
   check("/dexstatus shows it, with the group's own order", status.includes("approved its profile") && status.includes("This bot's order: <b>approved</b>"), status);
-  const again = await say(U.admin, GROUP, `/dexpaid ${TOKEN.ours}`);
+  const again = await say(U.admin, GROUP, `/dexpay ${TOKEN.ours}`);
   check("and nobody can pay for it twice", again.includes("already Dex paid"), again);
 });
 
 await scenario("a payment that would pay someone else too", async () => {
-  let mark = sendText(U.admin, GROUP, `/dexpaid ${TOKEN.evil}`);
+  let mark = sendText(U.admin, GROUP, `/dexpay ${TOKEN.evil}`);
   const step1 = await prompt(mark, "Dex paid · 1/4");
   check("a coin from elsewhere starts empty", !buttons(step1).some((b) => b.startsWith("dexpaid:keep")), buttons(step1).join(" "));
   const tooShort = await say(U.admin, GROUP, "short", step1.result.message_id);
@@ -505,7 +505,7 @@ await scenario("a payment that would pay someone else too", async () => {
 });
 
 await scenario("a price over the bot's limit", async () => {
-  let mark = sendText(U.admin, GROUP, `/dexpaid ${TOKEN.pricey}`);
+  let mark = sendText(U.admin, GROUP, `/dexpay ${TOKEN.pricey}`);
   const step1 = await prompt(mark, "Dex paid · 1/4");
   mark = sendText(U.admin, GROUP, "A coin whose listing costs more than usual.", step1.result.message_id);
   const step2 = await prompt(mark, "Dex paid · 2/4");

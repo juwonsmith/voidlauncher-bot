@@ -94,7 +94,7 @@ globalThis.fetch = async (input, init) => {
 const { launchWithPumpPortalApiKey } = await import("../src/launchpads/pumpportal.js");
 const { broadcastSolanaLaunch, confirmSolanaLaunch } = await import("../src/launchpads/solanaLaunch.js");
 const { sendEvmLaunch } = await import("../src/launchpads/evmLaunch.js");
-const { LaunchSentError, LaunchStoppedError, isRetryableLaunchJobError } = await import("../src/launchErrors.js");
+const { LaunchSentError, LaunchStoppedError, isRetryableLaunchJobError, recordingFailure } = await import("../src/launchErrors.js");
 
 beforeEach(() => {
   creates = [];
@@ -295,4 +295,17 @@ test("a job goes back in the queue only for trouble from before the launch", () 
   assert.equal(isRetryableLaunchJobError(new Error("Pinata upload request failed after 5 attempts: fetch failed")), true);
   assert.equal(isRetryableLaunchJobError(new LaunchStoppedError("fetch failed")), false);
   assert.equal(isRetryableLaunchJobError(new LaunchSentError("https://explorer.fake/tx/0x1", undefined, "fetch failed")), false);
+});
+
+test("a database error while recording a failed launch doesn't replace what happened to the launch", async () => {
+  const sent = new LaunchSentError("https://explorer.fake/tx/0x1");
+  const lost: unknown[] = [];
+  const outcome = await recordingFailure(
+    () => Promise.reject(sent),
+    () => Promise.reject(new Error("timeout exceeded when trying to connect")),
+    (error) => lost.push(error)
+  ).catch((error: unknown) => error);
+  assert.equal(outcome, sent);
+  assert.equal(isRetryableLaunchJobError(outcome), false);
+  assert.equal(lost.length, 1);
 });

@@ -6,12 +6,13 @@ import { isIP, type LookupFunction } from "node:net";
 export const BLOCKED_IMAGE_URL = "That image link isn't allowed. Use a public http:// or https:// link, or upload the image.";
 
 function isPrivateV4(address: string): boolean {
-  const [a, b] = address.split(".").map(Number);
+  const [a, b, c] = address.split(".").map(Number);
   if (a === 0 || a === 10 || a === 127) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
   if (a === 169 && b === 254) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && (b === 168 || b === 0)) return true;
+  // Only 192.0.0.0/24 and 192.0.2.0/24 are reserved. The rest of 192.0.x.x is public: WordPress serves images from it.
+  if (a === 192 && (b === 168 || (b === 0 && (c === 0 || c === 2)))) return true;
   if (a === 198 && (b === 18 || b === 19)) return true;
   return a >= 224;
 }

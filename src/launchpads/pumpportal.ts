@@ -24,6 +24,7 @@ import {
   quarantineVanityMint,
   releaseCustomCaOrder,
   releaseVanityMint,
+  reopenCustomCaOrder,
   reserveCustomCaOrder
 } from "../db.js";
 import { feeRecipients } from "../feeShares.js";
@@ -60,6 +61,8 @@ type PumpSdkPackage = {
 
 const PUMPPORTAL_TIMEOUT_MS = 60_000;
 const UPLOAD_TIMEOUT_MS = 60_000;
+/** No new attempt starts after this long. */
+const RETRY_BUDGET_MS = 90_000;
 
 interface PinataResponse {
   data?: {
@@ -993,6 +996,16 @@ async function reserveCustomMint(proposal: Proposal): Promise<MintKeypair> {
 }
 
 /**
+ * Whether an idea's custom CA is free again. One is marked used when its launch may have gone out; if its coin still
+ * doesn't exist a while later, that launch never landed.
+ */
+export async function reopenUnlaunchedCustomCa(proposalId: number): Promise<boolean> {
+  const order = await getCustomCaOrder(proposalId);
+  if (order?.status !== "used" || !order.address || (await accountExists(order.address))) return false;
+  return reopenCustomCaOrder(proposalId);
+}
+
+/**
  * Marks a mint used once its coin launched or may have, and frees it otherwise. A database error here is only logged: it
  * must not turn a finished launch into a failed one, or hide the error that says the launch may have landed.
  */
@@ -1142,6 +1155,7 @@ function errorMessage(error: unknown): string {
 }
 
 async function retryFetch(label: string, run: () => Promise<Response>, attempts = 5): Promise<Response> {
+  const startedAt = Date.now();
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -1156,10 +1170,12 @@ async function retryFetch(label: string, run: () => Promise<Response>, attempts 
       console.warn(`[retry] ${label} failed. Attempt ${attempt}/${attempts}: ${errorMessage(error)}`);
     }
 
+    // Launches run one at a time, so a service that keeps hanging would hold up everyone's.
+    if (Date.now() - startedAt > RETRY_BUDGET_MS) break;
     await delay(750 * attempt);
   }
 
-  throw new Error(`${label} failed after ${attempts} attempts: ${errorMessage(lastError)}`);
+  throw new Error(`${label} kept failing: ${errorMessage(lastError)}`);
 }
 
 function isRetryableStatus(status: number): boolean {

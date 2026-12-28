@@ -53,6 +53,8 @@ export interface SolanaFeePlan {
   pumpShares: Array<{ mint: string; amount: bigint }>;
   bags: Array<{ mint: string; amount: bigint }>;
   bagsError?: string;
+  /** Fee-sharing coins that couldn't be checked. The rest of the plan still stands. */
+  pumpShareErrors: string[];
 }
 
 export function solanaPlanTotals(plan: SolanaFeePlan): { pumpfun: bigint; bags: bigint } {
@@ -75,8 +77,8 @@ export async function planSolanaFeeClaims(walletAddress: string, pumpMints: stri
   const pumpCurve = curveInfo ? positive(BigInt(curveInfo.lamports) - curveRent) : 0n;
   const pumpAmm = ammInfo && ammInfo.data.length >= 72 ? ammInfo.data.readBigUInt64LE(64) : 0n;
 
-  const pumpShares = await planPumpSharePayouts(connection, sdk, wallet, pumpMints);
-  return { wallet: walletAddress, pumpCurve, pumpAmm, pumpShares, ...(await planBagsClaims(connection, wallet)) };
+  const shares = await planPumpSharePayouts(connection, sdk, wallet, pumpMints);
+  return { wallet: walletAddress, pumpCurve, pumpAmm, ...shares, ...(await planBagsClaims(connection, wallet)) };
 }
 
 async function planPumpSharePayouts(
@@ -84,7 +86,7 @@ async function planPumpSharePayouts(
   sdk: PumpFeeSdk,
   wallet: PublicKey,
   mints: string[]
-): Promise<SolanaFeePlan["pumpShares"]> {
+): Promise<Pick<SolanaFeePlan, "pumpShares" | "pumpShareErrors">> {
   const online = new sdk.OnlinePumpSdk(connection);
   // A malformed record must not stop the wallet's other coins from being checked.
   const coins = mints.flatMap((mint) => {
@@ -94,24 +96,30 @@ async function planPumpSharePayouts(
       return [];
     }
   });
+  const pumpShares: SolanaFeePlan["pumpShares"] = [];
+  const pumpShareErrors: string[] = [];
   const configs = await getAccountsInfo(
     connection,
     coins.map((coin) => sdk.feeSharingConfigPda(coin.key))
   );
-  const shares: SolanaFeePlan["pumpShares"] = [];
   for (const [index, info] of configs.entries()) {
     if (!info) continue;
-    const shareBps = sdk.PUMP_SDK.decodeSharingConfig(info)
-      .shareholders.filter((holder) => holder.address.equals(wallet))
-      .reduce((total, holder) => total + holder.shareBps, 0);
-    if (shareBps <= 0) continue;
+    // One coin that can't be read must not keep the wallet from claiming everything else.
+    try {
+      const shareBps = sdk.PUMP_SDK.decodeSharingConfig(info)
+        .shareholders.filter((holder) => holder.address.equals(wallet))
+        .reduce((total, holder) => total + holder.shareBps, 0);
+      if (shareBps <= 0) continue;
 
-    // Pump.fun only pays out once a coin's fees reach its minimum; smaller balances wait for more trading.
-    const { distributableFees, canDistribute } = await online.getMinimumDistributableFee(coins[index].key);
-    const amount = (BigInt(distributableFees.toString()) * BigInt(shareBps)) / 10_000n;
-    if (canDistribute && amount > 0n) shares.push({ mint: coins[index].mint, amount });
+      // Pump.fun only pays out once a coin's fees reach its minimum; smaller balances wait for more trading.
+      const { distributableFees, canDistribute } = await online.getMinimumDistributableFee(coins[index].key);
+      const amount = (BigInt(distributableFees.toString()) * BigInt(shareBps)) / 10_000n;
+      if (canDistribute && amount > 0n) pumpShares.push({ mint: coins[index].mint, amount });
+    } catch (error) {
+      pumpShareErrors.push(`${shortAddress(coins[index].mint)}: ${errorText(error)}`);
+    }
   }
-  return shares;
+  return { pumpShares, pumpShareErrors };
 }
 
 async function planBagsClaims(connection: Connection, wallet: PublicKey): Promise<Pick<SolanaFeePlan, "bags" | "bagsError">> {

@@ -194,7 +194,7 @@ export function commandHelpMessage(): string {
       ? [
           "",
           "<b>Dex Paid</b>",
-          "<code>/dexpaid &lt;token&gt;</code> - group admins: pay DexScreener for a token's profile from the group wallet",
+          "<code>/dexpay &lt;token&gt;</code> - group admins: pay DexScreener for a token's profile from the group wallet",
           "<code>/dexstatus &lt;token&gt;</code> - check whether a token is Dex paid"
         ]
       : []),

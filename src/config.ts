@@ -43,6 +43,8 @@ const envSchema = z.object({
   ELYSIUM_EXPLORER_URL: z.string().default("https://elysium.kinetiq.xyz"),
   ELYSIUM_FACTORY: z.string().default(""),
   ELYSIUM_ROUTER: z.string().default(""),
+  // Factories the launchpad used before (comma-separated). Their coins keep earning, so fee claims still look there.
+  ELYSIUM_OLD_FACTORIES: z.string().default("0x9A5b6E0F7a2b7d98b8B55130961ebb45a0Bc13db"),
   // Uniswap v4 PoolManager on Elysium (Uniswap sdk-core addresses.ts) and canonical USDC.
   ELYSIUM_POOL_MANAGER: z.string().default("0xE2e105d3F7209A9DA11f83cCf3E7398a753823F1"),
   ELYSIUM_USDC: z.string().default("0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65"),

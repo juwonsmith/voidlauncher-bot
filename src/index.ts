@@ -68,6 +68,7 @@ import {
   launchWithPumpFunSdk,
   launchWithPumpPortalApiKey,
   recoverAbandonedMints,
+  reopenUnlaunchedCustomCa,
   retryPumpFunFeeSharing,
   sendPlatformFeeIfEnabled,
   type PlatformFeeResult,
@@ -122,7 +123,7 @@ import {
   type WalletView
 } from "./wallets.js";
 import { logError, logInfo } from "./logger.js";
-import { LaunchSentError, isRetryableLaunchJobError, isTransientNetworkError } from "./launchErrors.js";
+import { LaunchSentError, isRetryableLaunchJobError, isTransientNetworkError, recordingFailure } from "./launchErrors.js";
 import { createLaunchJobWorker } from "./launchJobWorker.js";
 import {
   ADMIN_ONLY,
@@ -215,6 +216,8 @@ const grinderApi: GrinderApi = {
   submitResult: storeCustomCaResult
 };
 const activeFeeClaims = new Set<string>();
+/** People whose groups are being looked up for /exportgroupwallet. */
+const activeGroupSearches = new Set<number>();
 /** Launched ideas whose fee sharing is being set up again. */
 const activeFeeRetries = new Set<number>();
 const SETTINGS_REFUSED = "Only the idea's creator (until it's approved, from a DM or its group) and its group's admins can edit this.";
@@ -222,6 +225,8 @@ const CANCEL_REFUSED = "Only the idea's creator and its group's admins can cance
 const BUTTON_NOT_ON_MESSAGE = "That button isn't on this message.";
 const DM_IDEA_NOTE = "Ideas sent here are reviewed by the bot's operators. For your group's admins to review it, submit it in the group.";
 const SETTINGS_WAIT = "A launch of this idea is queued or running, so its settings can't change right now.";
+const WIZARD_NEEDS_ACCOUNT =
+  "The idea wizard can't follow anonymous posts. Turn off Remain Anonymous for a moment, or send the whole idea in one message (see /help).";
 const DRAFT_GONE = "No draft in progress. Start with /idea.";
 const DRAFT_TTL_MS = 24 * 60 * 60_000;
 const REJECTION_TTL_MS = 60 * 60_000;
@@ -563,16 +568,27 @@ bot.command("exportgroupwallet", async (ctx) => {
   const [, groupId] = ctx.message.text.split(/\s+/, 2);
   if (groupId) return sendGroupWalletExport(ctx, ctx.from.id, groupId);
 
-  const groups = await exportableGroups(ctx.from.id);
-  if (groups.length === 0) {
-    return ctx.reply(
-      "There's no group wallet you can export. A group's owner can export its wallets here, as long as the bot is still in the group."
-    );
-  }
-  return ctx.reply("Select a group wallet to export:", {
-    ...telegramReplyOptions,
-    reply_markup: {
-      inline_keyboard: groups.map((group) => [{ text: group.label, callback_data: `export_group:${group.id}` }])
+  // Telegram is asked about every group with a wallet, and the bot reads no new messages while a handler is busy.
+  const userId = ctx.from.id;
+  if (activeGroupSearches.has(userId)) return ctx.reply("Still looking for your groups. One moment.");
+  activeGroupSearches.add(userId);
+  inBackground(ctx, "group_export_list_failed", async () => {
+    try {
+      const groups = await exportableGroups(userId);
+      if (groups.length === 0) {
+        await ctx.reply(
+          "There's no group wallet you can export. A group's owner can export its wallets here, as long as the bot is still in the group."
+        );
+        return;
+      }
+      await ctx.reply("Select a group wallet to export:", {
+        ...telegramReplyOptions,
+        reply_markup: {
+          inline_keyboard: groups.map((group) => [{ text: group.label, callback_data: `export_group:${group.id}` }])
+        }
+      });
+    } finally {
+      activeGroupSearches.delete(userId);
     }
   });
 });
@@ -693,10 +709,11 @@ bot.command("cancel", async (ctx) => {
 
 bot.on("text", async (ctx, next) => {
   const key = draftKey(ctx);
-  const rejectionDraft = key ? rejectionDraftFor(key) : undefined;
-  if (key && rejectionDraft && !ctx.message.text.startsWith("/") && isRejectionReply(ctx, rejectionDraft)) {
+  const rejectionKey = rejectionKeyFor(ctx, key);
+  const rejectionDraft = rejectionKey ? rejectionDraftFor(rejectionKey) : undefined;
+  if (rejectionKey && rejectionDraft && !ctx.message.text.startsWith("/") && isRejectionReply(ctx, rejectionDraft)) {
     try {
-      await applyRejectionText(ctx, key, rejectionDraft, ctx.message.text.trim());
+      await applyRejectionText(ctx, rejectionKey, rejectionDraft, ctx.message.text.trim());
       await safeDeleteWizardInput(ctx, ctx.message.message_id);
     } catch (error) {
       await ctx.reply(formatError(error), telegramReplyOptions);
@@ -1148,7 +1165,7 @@ bot.command("launchcheck", async (ctx) => {
   return ctx.reply(lines.join("\n"), telegramReplyOptions);
 });
 
-// /dexpaid and /dexstatus: a group pays DexScreener for a token's profile through Bags. Registered after the idea
+// /dexpay and /dexstatus: a group pays DexScreener for a token's profile through Bags. Registered after the idea
 // wizard, so the wizard gets first look at text and photo replies.
 registerDexPaid(bot, { isBotAdmin, inBackground, safeAnswerCallback, audit, formatError });
 
@@ -2116,13 +2133,11 @@ async function executeLaunchJob(job: LaunchJob): Promise<void> {
       actorId: job.actorId
     });
 
-    let result: LaunchResult;
-    try {
-      result = await runQueuedLaunch(proposal, job.mode, job.chatId, job.actorId);
-    } catch (error) {
-      await finishLaunchAttempt(attemptId, { status: "failed", error: error instanceof Error ? error.message : String(error) });
-      throw error;
-    }
+    const result = await recordingFailure(
+      () => runQueuedLaunch(proposal, job.mode, job.chatId, job.actorId),
+      (error) => finishLaunchAttempt(attemptId, { status: "failed", error: errorTextOf(error) }),
+      (error) => logError("launch_attempt_not_recorded", error, { jobId: job.id, attemptId })
+    );
 
     // The coin is launched and the wallet has paid. Nothing from here on may send the job back to the queue: a retry
     // would launch a second coin and spend again. So these steps are tried on their own, and a failure is logged.
@@ -2173,8 +2188,8 @@ async function executeLaunchJob(job: LaunchJob): Promise<void> {
 
 /**
  * Records a launch that went through. The database can be briefly unreachable when the bot is busy, so each write is
- * tried a few times. If one still fails, the job stays "running" until failStaleLaunchJobs marks it interrupted: never
- * queued again, so the coin isn't launched twice.
+ * tried a few times. If the idea can't be marked launched, the job isn't completed either: it stays "running" until
+ * failStaleLaunchJobs marks it interrupted, so the bot never queues it again and the next spend card warns about it.
  */
 async function recordLaunch(
   job: { id: number; proposalId: number; mode: LaunchMode; chatId: string; actorId?: number },
@@ -2199,7 +2214,9 @@ async function recordLaunch(
         })
     ]
   ];
+  let ideaMarked = true;
   for (const [step, write] of steps) {
+    if (step === "job" && !ideaMarked) continue;
     for (let attempt = 1; ; attempt += 1) {
       try {
         await write();
@@ -2207,6 +2224,7 @@ async function recordLaunch(
       } catch (error) {
         if (attempt >= 4) {
           logError("launch_record_failed", error, { step, jobId: job.id, proposalId: job.proposalId, signature: result.signature, mint: result.mint });
+          if (step === "proposal") ideaMarked = false;
           break;
         }
         await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
@@ -2455,6 +2473,8 @@ function platformFeeForProposal(proposal: Proposal): number {
 async function mintReadinessProblem(proposal: Proposal): Promise<string | undefined> {
   const customCa = customCaRequest(proposal);
   if (customCa) {
+    // An earlier launch that may have gone out used it up; if its coin never appeared, it's still good.
+    await reopenUnlaunchedCustomCa(proposal.id).catch((error) => logError("custom_ca_reopen_failed", error, { proposalId: proposal.id }));
     const order = await getCustomCaOrder(proposal.id);
     // A reservation left by a crashed launch is reclaimed at launch time, so let the launch decide.
     if (order?.status === "ready" || order?.status === "reserved") return undefined;
@@ -2702,6 +2722,11 @@ function parseIdeaCommandShortcut(text: string): Partial<CoinIdeaInput> {
 }
 
 async function startWizard(ctx: Context, data: Partial<CoinIdeaInput> = {}): Promise<void> {
+  // Their messages come from a shared stand-in and their button presses from themselves, so the two can't be matched up.
+  if (senderChatOf(ctx)) {
+    await ctx.reply(WIZARD_NEEDS_ACCOUNT, telegramReplyOptions);
+    return;
+  }
   const key = draftKey(ctx);
   if (!key) {
     await ctx.reply("I could not identify this chat/user.");
@@ -3134,6 +3159,17 @@ function draftFor(key: string | undefined): Draft | undefined {
   if (Date.now() - draft.touchedAt <= DRAFT_TTL_MS) return draft;
   dropDraft(key);
   return undefined;
+}
+
+/**
+ * Whose rejection this message answers. An anonymous admin presses Reject as themselves but writes as the group, so
+ * their reason is matched by the prompt it replies to. applyRejectionText checks that they may reject the idea.
+ */
+function rejectionKeyFor(ctx: Context, key: string | undefined): string | undefined {
+  if (!senderChatOf(ctx) || senderChatOf(ctx)?.id !== ctx.chat?.id) return key;
+  const replyTo = (ctx.message as { reply_to_message?: { message_id: number } } | undefined)?.reply_to_message?.message_id;
+  if (replyTo === undefined) return key;
+  return [...rejectionDrafts].find(([owner, draft]) => owner.startsWith(`${ctx.chat?.id}:`) && draft.promptMessageId === replyTo)?.[0] ?? key;
 }
 
 function rejectionDraftFor(key: string): RejectionDraft | undefined {
@@ -3830,12 +3866,14 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   } catch {
     // Polling never started.
   }
-  // A deploy shouldn't cut a launch, claim or payment in half: let it finish and record itself. Render allows about 30 seconds.
-  const deadline = Date.now() + 25_000;
+  const atMost = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  await Promise.race([draftWrites, atMost(1_000)]);
+  // A deploy shouldn't cut a launch, claim or payment in half: let it finish and record itself. Render waits as long as
+  // maxShutdownDelaySeconds in render.yaml says (300), then kills the process.
+  const deadline = Date.now() + 280_000;
   while (spendingNow() && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  const atMost = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
   await Promise.race([draftWrites, atMost(1_000)]);
   await Promise.race([closeDatabase().catch((error) => logError("database_close_failed", error)), atMost(2_000)]);
   // Timers and open connections would keep the process around until it's killed.
@@ -3885,7 +3923,7 @@ async function setupBotCommands(): Promise<void> {
     { command: "claimmyfees", description: "Claim your personal creator fees" },
     ...(config.DEX_ORDERS_ENABLED
       ? [
-          { command: "dexpaid", description: "Pay DexScreener for a token's profile (admins)" },
+          { command: "dexpay", description: "Pay DexScreener for a token's profile (admins)" },
           { command: "dexstatus", description: "Check a token's DexScreener profile" }
         ]
       : []),
