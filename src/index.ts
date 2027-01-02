@@ -43,7 +43,6 @@ import {
   markLaunched,
   quarantineInexactVanityMints,
   rejectProposal,
-  updateProposalCashback,
   updateProposalFeeShares,
   assertDatabaseReady,
   closeDatabase,
@@ -104,8 +103,8 @@ import { parseDecimalAmount } from "./amounts.js";
 import { dexPaymentsInFlight, registerDexPaid } from "./dexPaid.js";
 import { normalizeFeeShareSetting } from "./feeShares.js";
 import { LaunchChecks } from "./launchChecks.js";
-import { effectiveCashback } from "./launchSettings.js";
-import { WIZARD_BUTTON_BUSY, WIZARD_BUTTON_STALE, wizardButtonFitsStep, type DraftStep } from "./wizardSteps.js";
+import { CASHBACK_ENDED, cashbackNote } from "./launchSettings.js";
+import { answersEndedCashback, WIZARD_BUTTON_BUSY, WIZARD_BUTTON_STALE, withoutCashback, wizardButtonFitsStep, type DraftStep } from "./wizardSteps.js";
 import { evmNativeSymbol, isEvmLaunchpad, type CoinIdeaInput, type Launchpad, type LaunchResult, type Proposal } from "./types.js";
 import {
   exportWalletSecretBase58,
@@ -989,27 +988,8 @@ bot.command("feesettings", async (ctx) => {
   return ctx.reply(feeSettingsMessage(proposal), telegramReplyOptions);
 });
 
-bot.command("cashback", async (ctx) => {
-  const [, idText, value] = ctx.message.text.split(/\s+/, 3);
-  const id = Number(idText);
-  if (!Number.isInteger(id) || id <= 0 || !value) return ctx.reply("Usage: /cashback <proposal_id> on|off");
-  const proposal = await getProposal(id);
-  if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
-  if (!(await canEditProposalSettings(ctx, proposal))) return ctx.reply(SETTINGS_REFUSED);
-  if (proposal.launchpad !== "pumpfun") return ctx.reply("Cashback only applies to Pump.fun proposals.");
-  if (settingsLocked(proposal)) return ctx.reply(settingsLocked(proposal)!);
-  let enabled: boolean;
-  try {
-    enabled = parseOnOff(value);
-  } catch (error) {
-    return ctx.reply(formatError(error), telegramReplyOptions);
-  }
-  const updated = await updateProposalCashback(id, enabled);
-  if (!updated) return ctx.reply(await settingsNotChanged(id));
-  audit(ctx, "cashback_updated", id, { enabled });
-  await announceSettingsChange(ctx, updated);
-  return ctx.reply(feeSettingsMessage(updated), telegramReplyOptions);
-});
+// Kept so that old habits, and old cards' buttons, get an answer.
+bot.command("cashback", (ctx) => ctx.reply(CASHBACK_ENDED));
 
 bot.command("setfees", async (ctx) => {
   const [, idText, ...valueParts] = ctx.message.text.split(/\s+/);
@@ -1501,20 +1481,7 @@ bot.action(/^cancel_launch:(\d+)$/, async (ctx) => {
   await ctx.reply(outcome === "cancelled" ? `Launch #${proposal.id} was queued and has been cancelled.` : `Launch #${proposal.id} cancelled.`);
 });
 
-bot.action(/^cashback_toggle:(\d+)$/, async (ctx) => {
-  const proposal = await getProposal(Number(ctx.match[1]));
-  if (!proposal) return safeAnswerCallback(ctx, "Proposal not found.");
-  if (!(await canEditProposalSettings(ctx, proposal))) return safeAnswerCallback(ctx, SETTINGS_REFUSED);
-  if (settingsLocked(proposal)) return safeAnswerCallback(ctx, settingsLocked(proposal)!);
-  const enabled = !effectiveCashback(proposal);
-  const updated = await updateProposalCashback(proposal.id, enabled);
-  if (!updated) return safeAnswerCallback(ctx, await settingsNotChanged(proposal.id));
-  audit(ctx, "cashback_updated", proposal.id, { enabled });
-  await announceSettingsChange(ctx, updated);
-  await safeAnswerCallback(ctx, enabled ? "Cashback enabled." : "Cashback disabled.");
-  if (pressedOnLaunchCard(ctx, proposal.id)) return;
-  await ctx.reply(feeSettingsMessage(updated), telegramReplyOptions);
-});
+bot.action(/^cashback_toggle:(\d+)$/, (ctx) => safeAnswerCallback(ctx, CASHBACK_ENDED));
 
 bot.action(/^fees_menu:(\d+)$/, async (ctx) => {
   const proposal = await getProposal(Number(ctx.match[1]));
@@ -1526,12 +1493,6 @@ bot.action(/^fees_menu:(\d+)$/, async (ctx) => {
     ...telegramReplyOptions,
     reply_markup: {
       inline_keyboard: [
-        [
-          {
-            text: effectiveCashback(proposal) ? "Cashback: On" : "Cashback: Off",
-            callback_data: `cashback_toggle:${proposal.id}`
-          }
-        ],
         [
           { text: "No Fee Sharing", callback_data: `fees_set:${proposal.id}:none` },
           { text: "Creator 100%", callback_data: `fees_set:${proposal.id}:creator` }
@@ -1668,7 +1629,7 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
     await ctx.answerCbQuery(WIZARD_BUTTON_BUSY);
     return;
   }
-  if (!wizardButtonFitsStep(action, draft.step)) {
+  if (!wizardButtonFitsStep(action, draft.step) && !answersEndedCashback(action, draft.step)) {
     await ctx.answerCbQuery(WIZARD_BUTTON_STALE);
     return;
   }
@@ -1740,8 +1701,8 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
     }
 
     if (action.startsWith("cashback:")) {
-      draft.data.pumpfunCashback = action.endsWith(":on");
-      await ctx.answerCbQuery(draft.data.pumpfunCashback ? "Cashback enabled." : "Cashback disabled.");
+      draft.forcedStep = "feeShares";
+      await ctx.answerCbQuery(CASHBACK_ENDED);
       await advanceWizard(ctx, draft, true);
       return;
     }
@@ -2021,7 +1982,8 @@ async function reportInterruptedLaunchJobs(): Promise<void> {
 
 function ideaSettingsLines(proposal: Proposal): string[] {
   if (proposal.launchpad !== "pumpfun") return [];
-  return [`Cashback: <b>${effectiveCashback(proposal) ? "On" : "Off"}</b>`, `Fee sharing: <b>${feeShareLabel(proposal)}</b>`];
+  const note = cashbackNote(proposal);
+  return [`Fee sharing: <b>${feeShareLabel(proposal)}</b>`, ...(note ? [note] : [])];
 }
 
 /** An edit made from somewhere else, such as the creator's DM, still shows up where the admins are looking. */
@@ -2735,13 +2697,6 @@ function isValidEvmAddress(address: string): boolean {
   return /^0x[a-fA-F0-9]{40}$/.test(address.trim());
 }
 
-function parseOnOff(value: string): boolean {
-  const normalized = value.trim().toLowerCase();
-  if (["on", "yes", "true", "1", "enable", "enabled"].includes(normalized)) return true;
-  if (["off", "no", "false", "0", "disable", "disabled"].includes(normalized)) return false;
-  throw new Error("Use on or off.");
-}
-
 function assertSolanaAddress(value: string, label: string): void {
   const normalized = value.trim();
   if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(normalized)) {
@@ -2782,12 +2737,11 @@ function feeSettingsMessage(proposal: Proposal, withButtons = false): string {
     "",
     `<b>${escapeHtml(proposal.name)}</b> | <code>$${escapeHtml(proposal.symbol)}</code>`,
     `Launchpad: <b>${proposal.launchpad === "pumpfun" ? "Pump.fun" : proposal.launchpad}</b>`,
-    `&#127873; Cashback: <b>${effectiveCashback(proposal) ? "On" : "Off"}</b>`,
     `&#129309; Fee Share: <b>${feeShareLabel(proposal)}</b>`,
     "",
     withButtons
       ? "Use the buttons below to change launch fee settings."
-      : `Change them with <code>/cashback ${proposal.id} on|off</code>, <code>/setfees ${proposal.id}</code> or the Fees button on the idea's card.`,
+      : `Change them with <code>/setfees ${proposal.id}</code> or the Fees button on the idea's card.`,
     "Fee sharing can lock Pump.fun reward distribution once configured."
   ].join("\n");
 }
@@ -3060,11 +3014,10 @@ function nextDraftStep(draft: Draft): DraftStep {
   if (draft.step === "image") return "devBuy";
   if (draft.step === "devBuy") {
     if (draft.data.launchpad === "elysium") return "pair";
-    return draft.data.launchpad === "pumpfun" ? "cashback" : customCaStepOrPreview(draft);
+    return draft.data.launchpad === "pumpfun" ? "feeShares" : customCaStepOrPreview(draft);
   }
   if (draft.step === "pair") return "rewards";
   if (draft.step === "rewards") return "preview";
-  if (draft.step === "cashback") return "feeShares";
   if (draft.step === "feeShares") return customCaStepOrPreview(draft);
   if (draft.step === "feeShareWallet") return "feeSharePercent";
   if (draft.step === "feeSharePercent") return customCaStepOrPreview(draft);
@@ -3149,7 +3102,6 @@ function wizardQuestion(step: DraftStep, draft?: Draft): {
       "What should this coin be paired with? Holders earn their rewards in it.\nTap HYPE or USDC, or tap Other token and reply " +
       "with any token address on Elysium (it needs a HYPE pool on Uniswap v4).",
     rewards: "What share of every buy and sell goes to holders? It is paid in the paired token and can never change.",
-    cashback: "Pump.fun cashback uses the V2 create flow. Enable it only if you want cashback on this launch.",
     feeShares:
       "Choose Pump.fun creator-fee sharing. This can lock reward distribution once configured.",
     feeShareWallet: "Send the wallet that should receive part of the creator fees.",
@@ -3221,13 +3173,6 @@ function wizardQuestion(step: DraftStep, draft?: Draft): {
       ],
       [{ text: "❌ Cancel", callback_data: "wizard:cancel" }]
     ],
-    cashback: [
-      [
-        { text: "Cashback On", callback_data: "wizard:cashback:on" },
-        { text: "Cashback Off", callback_data: "wizard:cashback:off" }
-      ],
-      [{ text: "❌ Cancel", callback_data: "wizard:cancel" }]
-    ],
     feeShares: [
       [
         { text: "No Fee Sharing", callback_data: "wizard:fees:none" },
@@ -3268,7 +3213,6 @@ function wizardQuestion(step: DraftStep, draft?: Draft): {
     twitter: "X (optional)",
     image: "Image",
     devBuy: "Initial Buy",
-    cashback: "Cashback",
     feeShares: "Creator Fee Sharing",
     feeShareWallet: "Fee Recipient",
     feeSharePercent: "Recipient's Share",
@@ -3392,7 +3336,7 @@ function queueDraftWrite(write: () => Promise<void>): void {
 async function restoreDrafts(): Promise<void> {
   for (const { key, data, touchedAt } of await loadWizardDrafts(DRAFT_TTL_MS)) {
     if (drafts.has(key)) continue;
-    const saved = data as Omit<Draft, "messageIds"> & { messageIds: number[] };
+    const saved = withoutCashback(data as Omit<Draft, "messageIds"> & { messageIds: number[] });
     drafts.set(key, { ...saved, messageIds: new Set(saved.messageIds), touchedAt: touchedAt.getTime() });
   }
 }
@@ -3915,7 +3859,6 @@ function formatError(error: unknown, includeHelp = false): string {
 
 const IDEA_FIELD_LABELS: Record<string, string> = {
   pumpfunFeeShares: "FeeShares",
-  pumpfunCashback: "Cashback",
   pairAsset: "Pair",
   holderRewardBps: "HolderRewards",
   devBuyEth: "Initial buy"
@@ -4116,7 +4059,6 @@ async function setupBotCommands(): Promise<void> {
       : []),
     { command: "launchme", description: "Launch your own proposal" },
     { command: "feesettings", description: "Show proposal fee settings" },
-    { command: "cashback", description: "Set Pump.fun cashback on/off" },
     { command: "setfees", description: "Set Pump.fun fee sharing" },
     { command: "retryfees", description: "Set up fee sharing again after a launch" },
     { command: "exportgroupwallet", description: "DM: export a group's wallets (group owner)" },

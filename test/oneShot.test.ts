@@ -86,6 +86,7 @@ test("things given twice, misspelt or broken are named", () => {
   assert.throws(() => read("/launch Void Cat $VCAT\nWebiste: https://a.xyz"), /Webiste/);
   assert.throws(() => read("/launch Void Cat $VCAT\nImage: https://a.xyz/b.png"), /one picture/);
   assert.throws(() => read("/launch bonk Void Cat $VCAT\nCashback: on"), /only for Pump\.fun/);
+  assert.throws(() => read("/launch Void Cat $VCAT\nCashback: on"), /no longer accepts new cashback coins/);
 });
 
 test("a picture link works in place of an upload", () => {

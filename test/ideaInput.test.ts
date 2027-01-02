@@ -14,6 +14,7 @@ Object.assign(process.env, {
   ADMIN_TELEGRAM_IDS: "1",
   DATABASE_URL: "postgres://fake:fake@127.0.0.1:1/fake",
   WALLET_ENCRYPTION_KEY: crypto.randomBytes(32).toString("hex"),
+  // Left over on a server from before cashback ended. It has to be ignored.
   PUMPFUN_CASHBACK: "true",
   PUMPFUN_FEE_SHARES: "creator:10000",
   MIN_IMAGE_DIMENSION: "256",
@@ -26,7 +27,7 @@ Object.assign(pg.Pool.prototype, { query, connect: async () => ({ query, release
 
 const { parseDecimalAmount, parseDecimalEther } = await import("../src/amounts.js");
 const { normalizeFeeShareSetting, feeRecipients } = await import("../src/feeShares.js");
-const { effectiveCashback, effectiveFeeShares } = await import("../src/launchSettings.js");
+const { cashbackNote, effectiveFeeShares } = await import("../src/launchSettings.js");
 const { parseIdea } = await import("../src/parser.js");
 const { validateImageFile } = await import("../src/imageValidation.js");
 const { LaunchChecks } = await import("../src/launchChecks.js");
@@ -90,8 +91,6 @@ test("an idea that says none keeps the bot's defaults out, and one that says not
   assert.equal(effectiveFeeShares({ pumpfunFeeShares: "none" }), "none");
   assert.equal(feeShareLabel({ pumpfunFeeShares: "none" }), "None");
   assert.equal(feeShareLabel({}), "Creator 100%");
-  assert.equal(effectiveCashback({}), true);
-  assert.equal(effectiveCashback({ pumpfunCashback: false }), false);
 });
 
 const IDEA = "/idea pumpfun\nName: Example Cat\nSymbol: $ecat\nDescription: A coin about an example cat.";
@@ -102,6 +101,16 @@ test("a pasted idea says which line it can't read", () => {
   assert.throws(() => parseIdea(`${IDEA}\nDevBuySol: 0x10`), /DevBuySol/);
   assert.throws(() => parseIdea(`${IDEA}\nDevBuyEth: 0.01`), /only for Robinhood/);
   assert.throws(() => parseIdea(`${IDEA.replace("pumpfun", "bonk")}\nCashback: on`), /only for Pump\.fun/);
+});
+
+test("cashback has ended: asking for it is refused, and a coin saved with it says it launches without", () => {
+  assert.throws(() => parseIdea(`${IDEA}\nCashback: on`), /no longer accepts new cashback coins/);
+  assert.equal(parseIdea(`${IDEA}\nCashback: off`).name, "Example Cat");
+  const saved = { launchpad: "pumpfun", pumpfunCashback: true, status: "approved" } as const;
+  assert.match(cashbackNote(saved)!, /launches without cashback/);
+  assert.equal(cashbackNote({ ...saved, status: "launched" }), undefined);
+  assert.equal(cashbackNote({ ...saved, pumpfunCashback: false }), undefined);
+  assert.equal(cashbackNote({ ...saved, pumpfunCashback: undefined }), undefined);
 });
 
 test("a pasted description can run over several lines", () => {

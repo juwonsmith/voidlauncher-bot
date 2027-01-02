@@ -63,6 +63,27 @@ ids.launched = (
   )
 ).rows[0].id;
 
+// From before Pump.fun ended cashback: an approved idea with it on, and a draft left at that question.
+ids.oldCashback = (
+  await client.query(
+    `INSERT INTO proposals (launchpad, name, symbol, description, image, status, created_by, created_by_username, created_at,
+                            chat_id, pumpfun_cashback)
+     VALUES ('pumpfun', 'Older Cashback', 'OLDC', 'A coin saved with cashback on.', $1, 'approved', $2, $3, NOW(), $4, true)
+     RETURNING id`,
+    [IMAGE_URL, CREATOR, `user${CREATOR}`, GROUP_A]
+  )
+).rows[0].id;
+ids.draftMessage = 990001;
+await client.query("INSERT INTO wizard_drafts (draft_key, data, touched_at) VALUES ($1, $2, NOW())", [
+  `${LOCKED_USER}:${LOCKED_USER}`,
+  JSON.stringify({
+    step: "cashback",
+    data: { launchpad: "pumpfun", name: "Left Waiting", symbol: "WAIT", description: "A draft from before the update.", image: IMAGE_URL, pumpfunCashback: true },
+    promptMessageId: ids.draftMessage,
+    messageIds: [ids.draftMessage]
+  })
+]);
+
 // Same format as the bot's own (AES-256-GCM, iv.tag.data in base64), under a key the bot was never given.
 const otherKey = crypto.randomBytes(32);
 const iv = crypto.randomBytes(12);

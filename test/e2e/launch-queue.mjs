@@ -65,7 +65,7 @@ const id = await approvedIdea();
 const together = await Promise.all([db.enqueueLaunchJob(job(id)), db.enqueueLaunchJob(job(id, "personal")), db.enqueueLaunchJob(job(id, "api"))]);
 check("three modes confirmed at once queue one launch", together.filter((result) => result.queued).length === 1, together);
 check("the others are told which job is active", together.filter((result) => result.reason === "active").length === 2);
-check("settings can't change while it's queued", (await db.updateProposalCashback(id, true)) === undefined && (await db.updateProposalFeeShares(id, "none")) === undefined);
+check("settings can't change while it's queued", (await db.updateProposalFeeShares(id, "none")) === undefined);
 check("a queued launch can be cancelled", (await db.cancelQueuedLaunch(id)) === "cancelled");
 check("nothing is left for the worker", (await db.claimNextLaunchJob(3)) === undefined);
 check("cancelling again finds nothing", (await db.cancelQueuedLaunch(id)) === "none");

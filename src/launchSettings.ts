@@ -1,10 +1,16 @@
 // A Pump.fun idea's settings as its launch will use them: what the idea says, or the bot's defaults when it says nothing.
 // Cards and launches both read them here, so a card can't show something else than what gets launched.
 import { config } from "./config.js";
-import type { CoinIdeaInput } from "./types.js";
+import type { CoinIdeaInput, Proposal } from "./types.js";
 
-export function effectiveCashback(idea: Pick<CoinIdeaInput, "pumpfunCashback">): boolean {
-  return idea.pumpfunCashback ?? config.PUMPFUN_CASHBACK;
+/** Pump.fun refuses a create with cashback (error 6082, CashbackDeprecated), so every launch goes out without it. */
+export const CASHBACK_ENDED = "Pump.fun no longer accepts new cashback coins, so every coin launches without cashback.";
+
+/** For an idea saved with cashback on, before Pump.fun ended it: says what changed. Nothing for any other idea. */
+export function cashbackNote(idea: Pick<Proposal, "launchpad" | "pumpfunCashback" | "status">): string | undefined {
+  if (idea.launchpad !== "pumpfun" || !idea.pumpfunCashback) return undefined;
+  if (idea.status === "launched" || idea.status === "rejected") return undefined;
+  return "Cashback was on for this coin, but Pump.fun has ended it. It launches without cashback.";
 }
 
 /** "wallet:bps" pairs, "none", or empty. */

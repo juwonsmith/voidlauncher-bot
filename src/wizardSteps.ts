@@ -11,7 +11,6 @@ export type DraftStep =
   | "twitter"
   | "image"
   | "devBuy"
-  | "cashback"
   | "feeShares"
   | "feeShareWallet"
   | "feeSharePercent"
@@ -33,7 +32,6 @@ const BUTTON_STEPS = new Map<string, DraftStep>([
   ["pair", "pair"],
   ["pair_custom", "pair"],
   ["rewards", "rewards"],
-  ["cashback", "cashback"],
   ["fees", "feeShares"],
   ["fees_custom", "feeShares"],
   ["fees_percent", "feeSharePercent"],
@@ -52,4 +50,18 @@ export function wizardButtonFitsStep(action: string, step: DraftStep): boolean {
   const [button, value] = action.split(":");
   if (button === "skip") return value === step && SKIP_BUTTON_STEPS.includes(step);
   return BUTTON_STEPS.get(button) === step;
+}
+
+/**
+ * A draft saved before Pump.fun ended cashback: forgets the answer, and if it was waiting for one, waits for the next
+ * question instead. Its message still shows the old buttons, see answersEndedCashback.
+ */
+export function withoutCashback<T extends { step: string; data: { pumpfunCashback?: boolean } }>(draft: T): T {
+  const { pumpfunCashback: _ended, ...data } = draft.data;
+  return { ...draft, data, step: draft.step === "cashback" ? "feeShares" : draft.step };
+}
+
+/** A press on the old cashback question by a draft withoutCashback moved on. It gets the next question. */
+export function answersEndedCashback(action: string, step: DraftStep): boolean {
+  return action.startsWith("cashback:") && step === "feeShares";
 }

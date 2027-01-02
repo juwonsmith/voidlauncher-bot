@@ -585,10 +585,6 @@ export async function createProposal(
   });
 }
 
-export function updateProposalCashback(id: number, enabled: boolean): Promise<Proposal | undefined> {
-  return updateOpenProposal(id, "pumpfun_cashback", enabled);
-}
-
 export function updateProposalFeeShares(id: number, feeShares: string): Promise<Proposal | undefined> {
   return updateOpenProposal(id, "pumpfun_fee_shares", feeShares.trim() || null);
 }
@@ -599,8 +595,8 @@ export function updateProposalFeeShares(id: number, feeShares: string): Promise<
  */
 async function updateOpenProposal(
   id: number,
-  column: "pumpfun_cashback" | "pumpfun_fee_shares",
-  value: boolean | string | null
+  column: "pumpfun_fee_shares",
+  value: string | null
 ): Promise<Proposal | undefined> {
   await databaseReady;
   return withTransaction(async (client) => {

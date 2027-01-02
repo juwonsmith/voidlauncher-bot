@@ -649,6 +649,8 @@ const seedLog = fs.readFileSync(path.join(WORK_DIR, "seed.log"), "utf8").trim();
 if (seedExit !== 0) throw new Error(`seed failed: ${seedLog}`);
 const seeded = JSON.parse(seedLog.split("\n").pop());
 const LAUNCHED = Number(seeded.launched);
+const OLD_CASHBACK = Number(seeded.oldCashback);
+const CASHBACK_ENDED = "Pump.fun no longer accepts new cashback coins, so every coin launches without cashback.";
 console.log(`seeded: launched idea #${LAUNCHED}, a wallet the bot can't decrypt for user ${U.locked}; logs in ${WORK_DIR}`);
 
 const crashes = [];
@@ -798,13 +800,13 @@ await scenario("personal wallets", async () => {
 let P, K, G, R, E1, E2, E3, EDEF, RJ, DMP, ESC, RB;
 await scenario("ideas in one message, every launchpad", async () => {
   const pump = await submitIdea("a Pump.fun idea with every field", U.creator, A, "pumpfun", "Shot Pump", "SPUMP", {
-    fields: { Website: "https://example.com/spump", Telegram: "https://t.me/spump", Twitter: "https://x.com/spump", DevBuySol: "0.02", Cashback: "on", FeeShares: "creator" }
+    fields: { Website: "https://example.com/spump", Telegram: "https://t.me/spump", Twitter: "https://x.com/spump", DevBuySol: "0.02", Cashback: "off", FeeShares: "creator" }
   });
   P = pump.id;
-  for (const [label, needle] of [["dev buy", "Dev Buy: <b>0.02 SOL</b>"], ["cashback", "Cashback: <b>Enabled</b>"], ["fee share", "Fee Share: <b>Creator 100%</b>"], ["status", "Status: <b>Pending Review</b>"]]) {
+  for (const [label, needle] of [["dev buy", "Dev Buy: <b>0.02 SOL</b>"], ["fee share", "Fee Share: <b>Creator 100%</b>"], ["status", "Status: <b>Pending Review</b>"]]) {
     check(`...its card shows the ${label}`, textOf(pump.call).includes(needle), textOf(pump.call));
   }
-  check("...and Approve, Cashback, Fees and Reject buttons", [`approve:${P}`, `cashback_toggle:${P}`, `fees_menu:${P}`, `reject_prompt:${P}`].every((b) => buttonsOf(pump.call).includes(b)), buttonsOf(pump.call).join(" "));
+  check("...and Approve, Fees and Reject buttons, and nothing about cashback", !/cashback/i.test(JSON.stringify(pump.call.payload)) && [`approve:${P}`, `fees_menu:${P}`, `reject_prompt:${P}`].every((b) => buttonsOf(pump.call).includes(b)), buttonsOf(pump.call).join(" "));
   check("...and its links", linksOf(pump.call).length === 4, linksOf(pump.call).join(" "));
 
   const bonk = await submitIdea("a Bonk idea", U.creator, A, "bonk", "Shot Bonk", "SBONK");
@@ -812,7 +814,7 @@ await scenario("ideas in one message, every launchpad", async () => {
   check("...its card says Bonk", textOf(bonk.call).includes("Launchpad: <b>Bonk</b>"), textOf(bonk.call));
   const bags = await submitIdea("a Bags idea", U.creator, A, "bags", "Shot Bags", "SBAGS");
   G = bags.id;
-  check("...a Bags card has no cashback buttons", !buttonsOf(bags.call).some((b) => b.startsWith("cashback_toggle")), buttonsOf(bags.call).join(" "));
+  check("...a Bags card has no fee buttons", !buttonsOf(bags.call).some((b) => b.startsWith("fees_menu")), buttonsOf(bags.call).join(" "));
   const hood = await submitIdea("a Robinhood idea", U.creator, A, "robinhood", "Shot Hood", "SHOOD", { fields: { DevBuyEth: "0.005" } });
   R = hood.id;
   check("...its card shows the initial buy in ETH", textOf(hood.call).includes("Initial Buy: <b>0.005 ETH</b>"), textOf(hood.call));
@@ -837,6 +839,7 @@ await scenario("ideas in one message, every launchpad", async () => {
   await expectReply("an image that isn't a link is refused", U.creator, A, ideaText("pumpfun", "No Image", "NOIMG", { image: "my-logo.png" }), "Image must be a valid URL or Telegram upload.");
   await expectReply("a FeeShares value that isn't a split is refused when the idea is sent", U.admin, A, ideaText("pumpfun", "Bad Fees", "BFEES", { fields: { FeeShares: "half to my friend" } }), (t) => !t.includes("Proposal Submitted"));
   await expectReply("a Cashback value that isn't on/off is refused", U.creator, A, ideaText("pumpfun", "Bad Cash", "BCASH", { fields: { Cashback: "maybe" } }), "Invalid boolean value: maybe");
+  await expectReply("asking for cashback is refused, and says why", U.creator, A, ideaText("pumpfun", "Cash On", "CASHON", { fields: { Cashback: "on" } }), "no longer accepts new cashback coins");
   const short = await expectReply("a one-letter name is refused", U.creator, A, ideaText("pumpfun", "X", "XSHORT"), "Could not process that");
   info(`a one-letter name is refused with: "${textOf(short).split("<b>VoidLauncher</b>")[0].replace(/<[^>]+>/g, "").trim()}"`);
 
@@ -893,7 +896,7 @@ await scenario("approving", async () => {
   await refusedButton("Approve on an idea that doesn't exist says so", U.admin, A, "approve:999999", "Proposal not found.");
 
   const approved = await expectReply("a group admin approves a Pump.fun idea", U.admin, A, `/approve ${P}`, "Approved proposal", { timeout: 20_000 });
-  check("...and is told its cashback, fee sharing and how to launch", ["Cashback: <b>On</b>", "Fee sharing: <b>Creator 100%</b>", `/launchgroup ${P}`].every((n) => textOf(approved).includes(n)), textOf(approved));
+  check("...and is told its fee sharing and how to launch", ["Fee sharing: <b>Creator 100%</b>", `/launchgroup ${P}`].every((n) => textOf(approved).includes(n)), textOf(approved));
   await expectReply("/approve on an idea that's already approved says so, instead of approving it again", U.admin, A, `/approve ${P}`, (t) => t.includes(`#${P}`) && !t.includes("Approved proposal"), { timeout: 20_000 });
 
   for (const [label, id, from] of [["Bonk", K, U.admin], ["Bags", G, U.operator], ["Robinhood", R, U.owner], ["Elysium", E1, U.admin]]) {
@@ -934,7 +937,7 @@ await scenario("more Elysium ideas", async () => {
 await scenario("launching every launchpad (DRY_RUN)", async () => {
   await launchDry("Pump.fun from the group wallet", U.admin, A, `/launchgroup ${P}`, "group", P, "Shot Pump", [
     ["shows the dev buy", "Dev buy: <b>0.02 SOL</b>"],
-    ["shows cashback and fee sharing", "Fee sharing: <b>Creator 100%</b>"],
+    ["shows fee sharing", "Fee sharing: <b>Creator 100%</b>"],
     ["shows the wallet minimum", "Required wallet minimum"]
   ]);
   await launchDry("Pump.fun from the creator's own wallet", U.creator, U.creator, `/launchme ${P}`, "personal", P, "Shot Pump", [["says Personal Wallet", "Mode: <b>Personal Wallet</b>"]]);
@@ -1043,7 +1046,7 @@ await scenario("Telegram rate limits, and launches that went through", async () 
   check("...and no 'failed, will retry' notice for a launch that went through", !calls.slice(lost).some((c) => inChat(A)(c) && textOf(c).includes("failed and will retry")));
 });
 
-await scenario("cashback and fee sharing", async () => {
+await scenario("fee sharing, and cashback that has ended", async () => {
   const settings = await expectReply("/feesettings shows an idea's settings to its group", U.member, A, `/feesettings ${P}`, `Fee Settings #${P}`);
   check("...and when it says to use the buttons below, there are buttons", !textOf(settings).includes("Use the buttons below") || buttonsOf(settings).length > 0, "no buttons on the message");
   await expectReply("/feesettings: the idea's creator, in a DM", U.creator, U.creator, `/feesettings ${P}`, `Fee Settings #${P}`);
@@ -1051,14 +1054,11 @@ await scenario("cashback and fee sharing", async () => {
   await refused("/feesettings with an id that doesn't exist says so", U.member, A, "/feesettings 999999", "Proposal #999999 not found.");
   await refused("/feesettings: a stranger can't read another group's", U.stranger, B, `/feesettings ${P}`, policy.IDEA_PRIVATE);
 
-  await refused("/cashback with no arguments shows its usage", U.admin, A, "/cashback", "Usage: /cashback <proposal_id> on|off");
-  await refused("/cashback without on/off shows its usage", U.admin, A, `/cashback ${P}`, "Usage: /cashback <proposal_id> on|off");
-  await refused("/cashback on an id that doesn't exist says so", U.admin, A, "/cashback 999999 on", "Proposal #999999 not found.");
-  await refused("/cashback on a Robinhood idea says it's Pump.fun only", U.admin, A, `/cashback ${R} on`, "Cashback only applies to Pump.fun proposals.");
-  await expectReply("/cashback with a value that isn't on/off says to use on or off", U.admin, A, `/cashback ${P} maybe`, "Use on or off.");
-  await refused("the creator can't change cashback after approval", U.creator, A, `/cashback ${P} off`, "Only the idea's creator (until it's approved, from a DM or its group) and its group's admins can edit this.");
-  const off = await expectReply("a group admin turns cashback off", U.admin, A, `/cashback ${P} off`, "Cashback: <b>Off</b>");
-  check("...and the settings show it", textOf(off).includes(`Fee Settings #${P}`));
+  for (const text of ["/cashback", `/cashback ${P} on`]) await refused(`${text.split(" ").length > 1 ? "/cashback <id> on" : "/cashback"} says it has ended`, U.admin, A, text, CASHBACK_ENDED);
+  await expectAnswer("an old card's Cashback button says it has ended", U.admin, A, `cashback_toggle:${P}`, CASHBACK_ENDED);
+  const old = await expectReply("an idea saved with cashback on says it launches without", U.admin, A, `/feesettings ${OLD_CASHBACK}`, "Fee Settings");
+  check("...without the old buttons", !buttonsOf(old).some((b) => b.startsWith("cashback_toggle")));
+  await expectReply("...and so does its spend card", U.admin, A, `/launchgroup ${OLD_CASHBACK}`, (t) => t.includes("Confirm Launch Spend") && t.includes("It launches without cashback."), { timeout: 25_000 });
 
   await refused("/setfees with no arguments shows its usage", U.admin, A, "/setfees", "Usage: /setfees <proposal_id> none|creator|wallet:percent,wallet:percent");
   await refused("/setfees on a Bonk idea says it's Pump.fun only", U.admin, A, `/setfees ${K} creator`, "Fee sharing only applies to Pump.fun proposals.");
@@ -1069,12 +1069,9 @@ await scenario("cashback and fee sharing", async () => {
   check("...and the settings show it", textOf(split).includes(`${FEE_WALLET.slice(0, 4)}...${FEE_WALLET.slice(-4)}</code> 50% / Creator 50%`), textOf(split));
   await expectReply("...and back to none", U.admin, A, `/setfees ${P} none`, "Fee Share: <b>None</b>");
 
-  const { mark } = await expectAnswer("Cashback button: a group admin toggles it", U.admin, A, `cashback_toggle:${P}`, /Cashback (enabled|disabled)\./);
-  await expectAfter("...and the new settings are posted", mark, A, `Fee Settings #${P}`);
-  await refusedButton("Cashback button: a plain member can't", U.member, A, `cashback_toggle:${P}`, "Only the idea's creator (until it's approved, from a DM or its group) and its group's admins can edit this.");
   const menu = await expectAnswer("Fees button: a group admin opens the menu", U.admin, A, `fees_menu:${P}`, "Fee settings.");
   const menuCard = await expectAfter("...which comes with its buttons", menu.mark, A, `Fee Settings #${P}`);
-  check("...Cashback, None, Creator 100% and Custom Split", [`cashback_toggle:${P}`, `fees_set:${P}:none`, `fees_set:${P}:creator`, `fees_custom_prompt:${P}`].every((b) => buttonsOf(menuCard).includes(b)), buttonsOf(menuCard).join(" "));
+  check("...None, Creator 100% and Custom Split", [`fees_set:${P}:none`, `fees_set:${P}:creator`, `fees_custom_prompt:${P}`].every((b) => buttonsOf(menuCard).includes(b)), buttonsOf(menuCard).join(" "));
   await refusedButton("Fees button: a stranger can't open it", U.stranger, B, `fees_menu:${P}`, "Only the idea's creator (until it's approved, from a DM or its group) and its group's admins can edit this.");
   const creator = await expectAnswer("Creator 100%: a group admin sets it", U.admin, A, `fees_set:${P}:creator`, "Fee settings updated.");
   await expectAfter("...and the settings show it", creator.mark, A, "Fee Share: <b>Creator 100%</b>");
@@ -1089,12 +1086,21 @@ await scenario("cashback and fee sharing", async () => {
   // The creator, before approval, from their DM: the group hears about it.
   const notice = sendText(U.creator, U.creator, `/setfees ${EDEF} creator`);
   await expectAfter("the creator can't set Pump.fun fee sharing on an Elysium idea", notice, U.creator, "Fee sharing only applies to Pump.fun proposals.");
-  const fromDm = sendText(U.member, U.member, `/cashback ${ESC} on`);
-  await expectAfter("an admin-approved idea's creator can't change its cashback from a DM", fromDm, U.member, "Only the idea's creator");
+  const fromDm = sendText(U.member, U.member, `/setfees ${ESC} creator`);
+  await expectAfter("an admin-approved idea's creator can't change its settings from a DM", fromDm, U.member, "Only the idea's creator");
 });
 
 // ======================================================================================== the wizard
 let PWIZ, KWIZ, PWIZ2, RWIZ, EWIZ, EDM, EOWN, OPW;
+await scenario("a draft left at the cashback question before an update", async () => {
+  const w = wizardFor(U.locked, U.locked);
+  await wizPress("its old button moves on to fee sharing", w, "wizard:cashback:on", CASHBACK_ENDED, "creator-fee sharing", { messageId: seeded.draftMessage });
+  await wizPress("Creator 100%", w, "wizard:fees:creator", "Fee setting saved.", "Custom CA (optional)");
+  const { call } = await wizPress("Normal CA", w, "wizard:customca:none", "Normal CA.", "<b>Preview #0</b>");
+  check("...and the preview doesn't mention cashback", !/cashback/i.test(textOf(call)), textOf(call));
+  await wizPress("Cancel", w, "wizard:cancel", "Cancelled.", "Draft cancelled.");
+});
+
 await scenario("the wizard: Pump.fun in a group, every step", async () => {
   const w = wizardFor(U.creator, A);
   await wizCommand("/idea opens the wizard at the launchpad step", w, "/idea", "Choose Launchpad");
@@ -1122,8 +1128,7 @@ await scenario("the wizard: Pump.fun in a group, every step", async () => {
   check("...offering 0.01, 0.05 and Custom", ["wizard:devbuy:0.01", "wizard:devbuy:0.05", "wizard:devbuy_custom"].every((b) => buttonsOf(w.prompt?.call).includes(b)), buttonsOf(w.prompt?.call).join(" "));
   await wizPress("Custom asks for an amount in SOL", w, "wizard:devbuy_custom", "Send custom amount.", "Send any positive SOL amount");
   await wizSay("a negative amount is refused", w, "-1", "Send a valid SOL amount", { error: true });
-  await wizSay("0.03 SOL asks about cashback", w, "0.03", "Pump.fun cashback");
-  await wizPress("Cashback On asks about fee sharing", w, "wizard:cashback:on", "Cashback enabled.", "creator-fee sharing");
+  await wizSay("0.03 SOL asks about fee sharing", w, "0.03", "creator-fee sharing");
   await wizPress("Custom Split asks for the recipient's wallet", w, "wizard:fees_custom", "Custom split.", "Send the wallet that should receive");
   await wizSay("a wallet that isn't one is refused", w, "notawallet", "Send a valid fee recipient wallet.", { error: true });
   await wizSay("a real wallet asks for its percent", w, FEE_WALLET, "Choose what percent");
@@ -1137,7 +1142,7 @@ await scenario("the wizard: Pump.fun in a group, every step", async () => {
   await wizSay("text that would take over the time limit to find is refused", w, "pepe2", "over the 60 min limit", { error: true });
   await wizSay("4-letter text is priced, and the preview shows", w, "pepe", "<b>Preview #0</b>");
   const preview = textOf(w.prompt?.call);
-  for (const needle of ["Custom CA: <b>ends with pepe</b> (+0.1 SOL at launch)", "Cashback: <b>Enabled</b>", "Creator 65%", "35%", "Dev Buy: <b>0.03 SOL</b>"]) {
+  for (const needle of ["Custom CA: <b>ends with pepe</b> (+0.1 SOL at launch)", "Creator 65%", "35%", "Dev Buy: <b>0.03 SOL</b>"]) {
     check(`...the preview shows ${needle.replace(/<\/?b>/g, "")}`, preview.includes(needle), preview);
   }
   check("...with Submit and Cancel", ["wizard:submit", "wizard:cancel"].every((b) => buttonsOf(w.prompt?.call).includes(b)));
@@ -1178,9 +1183,8 @@ await scenario("the wizard: buttons left on answered questions do nothing", asyn
   await wizSay("image link", w, IMAGE_URL, "Choose the initial buy amount");
   const devBuy = w.prompt;
   const { call: amount } = await wizPress("Custom dev buy", w, "wizard:devbuy_custom", "Send custom amount.", "Send any positive SOL amount", { error: true });
-  await wizSay("0.03", w, "0.03", "Pump.fun cashback", { replyTo: messageIdOf(amount) });
-  await stale("an old dev buy button can't skip cashback", devBuy, "wizard:devbuy:0.05");
-  await wizPress("Cashback Off", w, "wizard:cashback:off", "Cashback disabled.", "creator-fee sharing");
+  await wizSay("0.03", w, "0.03", "creator-fee sharing", { replyTo: messageIdOf(amount) });
+  await stale("an old dev buy button can't skip fee sharing", devBuy, "wizard:devbuy:0.05");
 
   const fees = w.prompt;
   mark = calls.length;
@@ -1227,8 +1231,7 @@ await scenario("the wizard: Pump.fun in a DM, a photo, fee split by button", asy
   await wizCommand("/skip Telegram", w, "/skip", "Twitter/X link");
   await wizCommand("/skip Twitter", w, "/skip", "Reply with an image URL");
   await wizPhoto("a photo in a DM needs no reply", w, { fileId: "wtwo-logo", width: 1024, height: 1024 }, "Choose the initial buy amount");
-  await wizCommand("/skip the dev buy (default)", w, "/skip", "Pump.fun cashback");
-  await wizPress("Cashback Off", w, "wizard:cashback:off", "Cashback disabled.", "creator-fee sharing");
+  await wizCommand("/skip the dev buy (default)", w, "/skip", "creator-fee sharing");
   await wizPress("Custom Split", w, "wizard:fees_custom", "Custom split.", "Send the wallet");
   await wizSay("the recipient wallet", w, FEE_WALLET, "Choose what percent");
   await wizPress("20%", w, "wizard:fees_percent:20", "Recipient gets 20%.", "Custom CA (optional)");
@@ -1244,8 +1247,7 @@ await scenario("the wizard: the configured admin's and a group admin's Pump.fun 
   await wizSay("description", op, "The configured admin's wizard idea.", "website link");
   for (const step of ["website", "Telegram", "Twitter"]) await wizCommand(`/skip ${step}`, op, "/skip", /Telegram|Twitter|image/);
   await wizSay("image link", op, IMAGE_URL, "Choose the initial buy amount");
-  await wizPress("0.01", op, "wizard:devbuy:0.01", "Dev buy set.", "Pump.fun cashback");
-  await wizPress("Cashback On", op, "wizard:cashback:on", "Cashback enabled.", "creator-fee sharing");
+  await wizPress("0.01", op, "wizard:devbuy:0.01", "Dev buy set.", "creator-fee sharing");
   await wizPress("Creator 100%", op, "wizard:fees:creator", "Fee setting saved.", "Custom CA (optional)");
   await wizPress("Normal CA", op, "wizard:customca:none", "Normal CA.", "Fee Share: <b>Creator 100%</b>");
   const submitted = await wizPress("Submit", op, "wizard:submit", "Submitted.", "Proposal Submitted");
@@ -1256,8 +1258,7 @@ await scenario("the wizard: the configured admin's and a group admin's Pump.fun 
   await wizSay("description", admin, "A draft that gets cancelled at the preview.", "website link");
   for (const step of ["website", "Telegram", "Twitter"]) await wizCommand(`/skip ${step}`, admin, "/skip", /Telegram|Twitter|image/);
   await wizSay("image link", admin, IMAGE_URL, "Choose the initial buy amount");
-  await wizPress("0.05", admin, "wizard:devbuy:0.05", "Dev buy set.", "Pump.fun cashback");
-  await wizPress("Cashback Off", admin, "wizard:cashback:off", "Cashback disabled.", "creator-fee sharing");
+  await wizPress("0.05", admin, "wizard:devbuy:0.05", "Dev buy set.", "creator-fee sharing");
   await wizPress("No Fee Sharing", admin, "wizard:fees:none", "Fee setting saved.", "Custom CA (optional)");
   await wizPress("Normal CA", admin, "wizard:customca:none", "Normal CA.", "Fee Share: <b>None</b>");
   await wizPress("Cancel on the preview drops the draft", admin, "wizard:cancel", "Cancelled.", "Draft cancelled.");
@@ -1644,7 +1645,7 @@ await scenario("launching in one message", async () => {
   await refusedButton("...nor confirm a group launch", U.member, A, `confirm_launch:group:${own.id}`, policy.ADMIN_ONLY);
   await refusedButton("...nor approve it", U.member, A, `approve:${own.id}`, policy.ADMIN_ONLY, { messageId: own.messageId });
   await refusedButton("an admin can't confirm a group launch nobody approved", U.admin, A, `confirm_launch:group:${own.id}`, `Proposal #${own.id} must be approved first.`);
-  const toggled = await expectAnswer("cashback can be switched on the card", U.member, A, `cashback_toggle:${own.id}`, /^Cashback (en|dis)abled\.$/, { messageId: own.messageId });
+  const toggled = await expectAnswer("its fee split can be changed", U.member, A, `fees_set:${own.id}:creator`, "Fee settings updated.", { messageId: own.messageId });
   const edited = await maybeFind(toggled.mark, (c) => c.method === "editMessageCaption" && c.payload.message_id === own.messageId, 5_000);
   check("...which updates in place", Boolean(edited) && !edited.failed, edited?.error);
 
@@ -1725,8 +1726,7 @@ await scenario("with Elysium and custom CAs turned off", async () => {
   await wizSay("description", pumpWizard, "No custom CA step when it's off.", "website");
   for (const step of ["website", "Telegram", "Twitter"]) await wizCommand(`/skip ${step}`, pumpWizard, "/skip", /Telegram|Twitter|image/);
   await wizSay("image", pumpWizard, IMAGE_URL, "initial buy");
-  await wizPress("0.01", pumpWizard, "wizard:devbuy:0.01", "Dev buy set.", "cashback");
-  await wizPress("Cashback Off", pumpWizard, "wizard:cashback:off", "Cashback disabled.", "fee sharing");
+  await wizPress("0.01", pumpWizard, "wizard:devbuy:0.01", "Dev buy set.", "fee sharing");
   await wizPress("No Fee Sharing goes straight to the preview", pumpWizard, "wizard:fees:none", "Fee setting saved.", "<b>Preview #0</b>");
   await wizPress("Cancel", pumpWizard, "wizard:cancel", "Cancelled.", "Draft cancelled.");
   await expectReply("an approved Elysium idea gets no spend card while Elysium is off, and is told why", U.admin, A, `/launchgroup ${E1}`, (t) => t.includes("Elysium launches are off") && !t.includes("Confirm Launch Spend"), { timeout: 25_000 });
@@ -1739,7 +1739,7 @@ const one = async (sql, params) => (await pglite.query(sql, params)).rows[0];
 const idea = (id) => one("SELECT * FROM proposals WHERE id = $1", [id]);
 const pwiz = await idea(PWIZ);
 check("the group wizard's Pump.fun idea has everything it was given",
-  pwiz?.telegram === `https://t.me/${GROUP_A_USERNAME}` && pwiz?.image === "telegram:wpump-logo" && Number(pwiz?.dev_buy_sol) === 0.03 && pwiz?.pumpfun_cashback === true &&
+  pwiz?.telegram === `https://t.me/${GROUP_A_USERNAME}` && pwiz?.image === "telegram:wpump-logo" && Number(pwiz?.dev_buy_sol) === 0.03 && pwiz?.pumpfun_cashback === null &&
     pwiz?.pumpfun_fee_shares === `${FEE_WALLET}:3500,creator:6500` && pwiz?.custom_ca_pattern === "pepe" && pwiz?.custom_ca_position === "end" && Number(pwiz?.custom_ca_fee_sol) === 0.1 && pwiz?.chat_id === String(A),
   JSON.stringify({ ...pwiz, description: undefined }));
 const ewiz = await idea(EWIZ);
@@ -1751,9 +1751,9 @@ check("the HYPE/0% wizard idea: HYPE, 0, default buy, still pending (its image i
 const kwiz = await idea(KWIZ);
 check("the Bonk wizard idea: 0.05 SOL, no custom CA", Number(kwiz?.dev_buy_sol) === 0.05 && kwiz?.custom_ca_pattern === null, JSON.stringify(kwiz));
 const pwiz2 = await idea(PWIZ2);
-check("the DM Pump.fun wizard idea: 20/80 split, cashback off", pwiz2?.pumpfun_fee_shares === `${FEE_WALLET}:2000,creator:8000` && pwiz2?.pumpfun_cashback === false, JSON.stringify(pwiz2));
+check("the DM Pump.fun wizard idea: 20/80 split", pwiz2?.pumpfun_fee_shares === `${FEE_WALLET}:2000,creator:8000`, JSON.stringify(pwiz2));
 const opw = await idea(OPW);
-check("the configured admin's wizard idea: Creator 100%, cashback on", opw?.pumpfun_fee_shares === "creator:10000" && opw?.pumpfun_cashback === true, JSON.stringify(opw));
+check("the configured admin's wizard idea: Creator 100%", opw?.pumpfun_fee_shares === "creator:10000", JSON.stringify(opw));
 const e1 = await idea(E1);
 check("the one-message Elysium idea: HYPE, 0%, 0.2 HYPE", e1?.pair_asset === "HYPE" && Number(e1?.holder_reward_bps) === 0 && Number(e1?.dev_buy_eth) === 0.2, JSON.stringify(e1));
 const e3 = await idea(E3);

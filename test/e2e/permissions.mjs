@@ -480,7 +480,7 @@ await scenario("approving", async () => {
   check("an old idea traced to a group can be approved by that group's admin", true);
   const legacy = await waitFor(sendText(U.configuredAdmin, U.configuredAdmin, `/approve ${seeded.legacyPending}`), messageTo(U.configuredAdmin, "Approved proposal"), "the configured admin's approval of an old idea");
   check("a configured admin can approve an old idea with no known group, and is pointed at /launch", legacy.payload.text.includes(`/launch ${seeded.legacyPending}</code>`), legacy.payload.text);
-  check("approving a Pump.fun idea shows its cashback and fee sharing", legacy.payload.text.includes("Fee sharing:"), legacy.payload.text);
+  check("approving a Pump.fun idea shows its fee sharing", legacy.payload.text.includes("Fee sharing:"), legacy.payload.text);
 });
 
 await scenario("rejecting", async () => {
@@ -508,7 +508,7 @@ await scenario("API launches: the bot's own wallet", async () => {
   await refusedCommand("the creator can't /launch", U.creator, GROUP_A, `/launch ${pump}`, policy.API_LAUNCH_REFUSED);
   const card = await waitFor(sendText(U.configuredAdmin, GROUP_A, `/launch ${pump}`), messageTo(GROUP_A, "Confirm Launch Spend"), "the spend card");
   check("a configured admin gets the spend card", buttons(card).includes(`confirm_launch:api:${pump}`), buttons(card).join(" "));
-  check("the spend card shows cashback and fee sharing", card.payload.text.includes("Cashback:") && card.payload.text.includes("Fee sharing:"), card.payload.text);
+  check("the spend card shows fee sharing", card.payload.text.includes("Fee sharing:"), card.payload.text);
   await refusedButton("Confirm only works from the spend card itself", U.configuredAdmin, GROUP_A, `confirm_launch:api:${pump}`, BUTTON_NOT_ON_MESSAGE, { forged: true });
   const mark = tap(U.configuredAdmin, GROUP_A, `confirm_launch:api:${pump}`, { messageId: card.result.message_id });
   await waitFor(mark, messageTo(GROUP_A, "Launch queued"), "the queued job");
@@ -567,25 +567,23 @@ await scenario("personal launches: the caller's wallet", async () => {
 });
 
 let pending;
-await scenario("cashback and fee sharing", async () => {
+await scenario("fee sharing", async () => {
   await refusedCommand("a stranger can't redirect another group's fees with /setfees", U.stranger, GROUP_B, `/setfees ${pump} creator`, SETTINGS_REFUSED);
-  await refusedCommand("a stranger can't change another group's cashback", U.stranger, GROUP_B, `/cashback ${pump} on`, SETTINGS_REFUSED);
   await refusedButton("a stranger can't press the fee buttons", U.stranger, GROUP_B, `fees_set:${pump}:creator`, SETTINGS_REFUSED);
-  await refusedButton("a stranger can't press the cashback button", U.stranger, GROUP_B, `cashback_toggle:${pump}`, SETTINGS_REFUSED);
   await refusedButton("a stranger can't open the fee menu", U.stranger, GROUP_B, `fees_menu:${pump}`, SETTINGS_REFUSED);
   await refusedCommand("the creator can't change fees after approval", U.creator, GROUP_A, `/setfees ${pump} creator`, SETTINGS_REFUSED);
   const settings = await say(U.member, GROUP_A, `/feesettings ${pump}`);
   check("the refused edits changed nothing", settings.includes("None") || settings.includes("none") || settings.includes("off") || settings.includes("Off"), settings);
   pending = await newIdea(U.creator, GROUP_A, "pumpfun", "Still Pending", "PEND");
-  const own = await say(U.creator, GROUP_A, `/cashback ${pending} on`);
+  const own = await say(U.creator, GROUP_A, `/setfees ${pending} creator`);
   check("the creator can change settings before approval, in the idea's group", !own.includes("Only the idea's creator"), own);
-  const fromDm = sendText(U.creator, U.creator, `/cashback ${pending} off`);
+  const fromDm = sendText(U.creator, U.creator, `/setfees ${pending} none`);
   const notice = await waitFor(fromDm, messageTo(GROUP_A, `Settings changed on #${pending}`), "the notice in the idea's group");
-  check("a change made from the creator's DM is announced in the idea's group", notice.payload.text.includes("Cashback: <b>Off</b>"), notice.payload.text);
-  await refusedCommand("the creator can't change settings from a group the idea didn't come from", U.creator, GROUP_B, `/cashback ${pending} on`, SETTINGS_REFUSED);
+  check("a change made from the creator's DM is announced in the idea's group", notice.payload.text.includes("Fee sharing: <b>None</b>"), notice.payload.text);
+  await refusedCommand("the creator can't change settings from a group the idea didn't come from", U.creator, GROUP_B, `/setfees ${pending} creator`, SETTINGS_REFUSED);
   const fake = await say(U.creator, U.creator, `/setfees ${pending} NotAWallet:100`);
   check("a fee split has to name real wallets", fake.includes("real Solana wallet addresses"), fake);
-  const admin = await say(U.admin, GROUP_A, `/cashback ${pump} on`);
+  const admin = await say(U.admin, GROUP_A, `/setfees ${pump} none`);
   check("the group's admin can change them after approval", !admin.includes("Only the idea's creator"), admin);
 });
 
@@ -624,7 +622,7 @@ await scenario("anonymous admins and people posting as a channel", async () => {
   const approved = await waitFor(sendText(GROUP_ANONYMOUS_BOT, GROUP_A, `/approve ${anonIdea}`, asA), messageTo(GROUP_A, "Approved proposal"), "the anonymous admin's approval");
   check("an anonymous admin approves their own group's idea", approved.payload.text.includes("/launchgroup"), approved.payload.text);
   await refusedCommand("an anonymous admin of another group doesn't count as its creator", GROUP_ANONYMOUS_BOT, GROUP_B, `/launchme ${anonIdea}`, policy.PERSONAL_LAUNCH_REFUSED, asB);
-  await refusedCommand("...and can't change its settings", GROUP_ANONYMOUS_BOT, GROUP_B, `/cashback ${anonIdea} on`, SETTINGS_REFUSED, asB);
+  await refusedCommand("...and can't change its settings", GROUP_ANONYMOUS_BOT, GROUP_B, `/setfees ${anonIdea} creator`, SETTINGS_REFUSED, asB);
   await refusedCommand("anonymous admins don't all share one personal wallet", GROUP_ANONYMOUS_BOT, GROUP_B, "/mywallet", policy.PERSONAL_NEEDS_ACCOUNT, asB);
   await refusedCommand("...or its fees", GROUP_ANONYMOUS_BOT, GROUP_A, "/claimmyfees", policy.PERSONAL_NEEDS_ACCOUNT, asA);
   const noWallet = await say(GROUP_ANONYMOUS_BOT, GROUP_A, `/launchgroup ${anonIdea}`, asA);

@@ -29,7 +29,7 @@ import {
 } from "../db.js";
 import { feeRecipients } from "../feeShares.js";
 import { LaunchSentError, LaunchStoppedError, NonRetryableLaunchError } from "../launchErrors.js";
-import { effectiveCashback, effectiveFeeShares } from "../launchSettings.js";
+import { effectiveFeeShares } from "../launchSettings.js";
 import { imageValidationSummary, validateImageFile } from "../imageValidation.js";
 import type { LaunchResult, Proposal } from "../types.js";
 import { decryptMintSecret, getSolBalance, readPoolMintSecret } from "../wallets.js";
@@ -52,7 +52,6 @@ type PumpSdkPackage = {
   }) => BN;
   OnlinePumpSdk: new (connection: Connection) => { fetchGlobal: () => Promise<unknown> };
   PumpSdk: new () => {
-    createV2AndBuyInstructions: (args: Record<string, unknown>) => Promise<unknown[]>;
     createAndBuyInstructions: (args: Record<string, unknown>) => Promise<unknown[]>;
     createSharingConfigWithSocialRecipients: (args: Record<string, unknown>) => Promise<unknown[]>;
   };
@@ -487,31 +486,18 @@ async function sendPumpFunSdkCreateRequest(
     amount: solAmount
   });
 
-  const createInstructions = effectiveCashback(proposal)
-    ? await sdk.createV2AndBuyInstructions({
-        global,
-        mint: mintSigner.publicKey,
-        name: proposal.name,
-        symbol: proposal.symbol,
-        uri: metadataUri,
-        creator: signerKeypair.publicKey,
-        user: signerKeypair.publicKey,
-        solAmount,
-        amount: tokenAmount,
-        mayhemMode: false,
-        cashback: true
-      })
-    : await sdk.createAndBuyInstructions({
-        global,
-        mint: mintSigner.publicKey,
-        name: proposal.name,
-        symbol: proposal.symbol,
-        uri: metadataUri,
-        creator: signerKeypair.publicKey,
-        user: signerKeypair.publicKey,
-        solAmount,
-        amount: tokenAmount
-      });
+  // Always without cashback, whatever an older idea says: Pump.fun refuses it (see launchSettings.ts).
+  const createInstructions = await sdk.createAndBuyInstructions({
+    global,
+    mint: mintSigner.publicKey,
+    name: proposal.name,
+    symbol: proposal.symbol,
+    uri: metadataUri,
+    creator: signerKeypair.publicKey,
+    user: signerKeypair.publicKey,
+    solAmount,
+    amount: tokenAmount
+  });
 
   const { transaction, priorityFee } = await preparePumpFunCreateTransaction(
     connection,
@@ -541,8 +527,7 @@ export interface PreparedCreateTransaction {
 
 /**
  * Builds, signs and simulates the Pump.fun create+buy transaction, adding a priority fee when it fits in
- * Solana's 1,232-byte limit. Classic creates have room for it; cashback (createV2) creates do not, so they
- * go out without one.
+ * Solana's 1,232-byte limit. A coin whose name, ticker and metadata link leave no room for it goes out without one.
  */
 export async function preparePumpFunCreateTransaction(
   connection: Connection,
@@ -564,7 +549,7 @@ export async function preparePumpFunCreateTransaction(
   if (baseSize > MAX_TRANSACTION_BYTES) {
     throw new NonRetryableLaunchError(
       `Pump.fun create transaction is ${baseSize} bytes, over Solana's ${MAX_TRANSACTION_BYTES}-byte limit. ` +
-        "Shorten the coin name or ticker, or turn cashback off."
+        "Shorten the coin name or ticker."
     );
   }
   base.sign(feePayer, mintSigner);

@@ -3,7 +3,7 @@
 import type { InlineKeyboardButton } from "telegraf/types";
 import { config } from "./config.js";
 import { launchpadSupportsMode } from "./launchPolicy.js";
-import { effectiveCashback } from "./launchSettings.js";
+import { cashbackNote } from "./launchSettings.js";
 import { escapeHtml, feeShareLabel, launchKeyboard, launchpadName, proposalLinks } from "./messages.js";
 import { evmNativeSymbol, isEvmLaunchpad, type LaunchResult, type Proposal } from "./types.js";
 
@@ -61,7 +61,7 @@ function specs(proposal: Proposal): [label: string, value: string][] {
   ];
   if (proposal.launchpad === "pumpfun") {
     const fees = feeShareLabel(proposal).replace(/<[^>]+>/g, "");
-    rows.push(["CASHBACK", effectiveCashback(proposal) ? "On" : "Off"], ["FEE SHARE", fees.length > 18 ? "Custom split" : fees]);
+    rows.push(["FEE SHARE", fees.length > 18 ? "Custom split" : fees]);
   }
   if (proposal.launchpad === "elysium") {
     const pair = proposal.pairAsset ?? "HYPE";
@@ -77,7 +77,9 @@ function stageNote(proposal: Proposal, stage: CardStage, place: CardPlace): stri
   if (stage === "ready" || stage === "stopped") {
     const personal = place.hasCreator && launchpadSupportsMode("personal", proposal.launchpad);
     const group = proposal.status === "approved" ? "Group wallet: ready, an admin launches it." : "Group wallet: an admin approves it first.";
-    return [personal ? "Your wallet: launch now, no approval needed." : undefined, place.inGroup ? group : undefined].filter(Boolean).join("\n");
+    return [personal ? "Your wallet: launch now, no approval needed." : undefined, place.inGroup ? group : undefined, cashbackNote(proposal)]
+      .filter(Boolean)
+      .join("\n");
   }
   if (stage === "queued") return "Next in line.";
   if (stage === "launching") return "Uploading the picture and sending the launch.";
@@ -102,10 +104,7 @@ export function launchCardKeyboard(proposal: Proposal, stage: CardStage, place: 
     ]);
   }
   if (proposal.launchpad === "pumpfun") {
-    rows.push([
-      { text: effectiveCashback(proposal) ? "Cashback: On" : "Cashback: Off", callback_data: `cashback_toggle:${proposal.id}` },
-      { text: "Fees", callback_data: `fees_menu:${proposal.id}` }
-    ]);
+    rows.push([{ text: "Fees", callback_data: `fees_menu:${proposal.id}` }]);
   }
   rows.push([{ text: "Discard", callback_data: `launch_discard:${proposal.id}` }]);
   return rows;

@@ -83,7 +83,7 @@ export function parseIdea(text: string): CoinIdeaInput {
     devBuyEth: fields.has("devbuyeth") ? parseAmount("DevBuyEth", fields.get("devbuyeth")) : parseAmount("DevBuyHype", fields.get("devbuyhype")),
     pairAsset: optional(fields.get("pair") ?? fields.get("pairasset")),
     holderRewardBps: parseRewardPercent(fields.get("holderrewards") ?? fields.get("rewards")),
-    pumpfunCashback: parseOptionalBoolean(fields.get("cashback") ?? fields.get("pumpfuncashback")),
+    pumpfunCashback: parseCashback(fields.get("cashback") ?? fields.get("pumpfuncashback")),
     pumpfunFeeShares: optional(fields.get("feeshares") ?? fields.get("pumpfunfeeshares"))
   };
 
@@ -91,7 +91,7 @@ export function parseIdea(text: string): CoinIdeaInput {
 }
 
 const IDEA_FIELD_NAMES =
-  "Name, Symbol, Description, Website, Telegram, Twitter, Image, DevBuySol, DevBuyEth, DevBuyHype, Pair, HolderRewards, Cashback, FeeShares";
+  "Name, Symbol, Description, Website, Telegram, Twitter, Image, DevBuySol, DevBuyEth, DevBuyHype, Pair, HolderRewards, FeeShares";
 const IDEA_FIELDS = new Set([
   ...IDEA_FIELD_NAMES.toLowerCase().split(", "),
   "ticker",
@@ -99,6 +99,8 @@ const IDEA_FIELDS = new Set([
   "twitter/x",
   "pairasset",
   "rewards",
+  // Pump.fun ended cashback. Older templates still carry the line, so "off" is fine and "on" is told why not.
+  "cashback",
   "pumpfuncashback",
   "pumpfunfeeshares"
 ]);
@@ -129,6 +131,13 @@ function parseRewardPercent(value: string | undefined): number | undefined {
   const percent = Number(value.replace("%", "").trim());
   if (![0, 1, 3].includes(percent)) throw new Error("HolderRewards must be 0%, 1% or 3%.");
   return percent * 100;
+}
+
+/** Only "off" is left to say: an idea that asks for cashback is refused rather than launched as something else. */
+function parseCashback(value: string | undefined): boolean | undefined {
+  const cashback = parseOptionalBoolean(value);
+  if (cashback) throw new Error("Pump.fun no longer accepts new cashback coins. Remove the Cashback line to launch without it.");
+  return cashback;
 }
 
 function parseOptionalBoolean(value: string | undefined): boolean | undefined {

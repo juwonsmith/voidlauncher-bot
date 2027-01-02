@@ -64,7 +64,7 @@ export function canViewIdea(actor: Actor, idea: IdeaOrigin & IdeaAuthor): boolea
 }
 
 /**
- * Cashback and fee sharing. Admins approve an idea with its settings as they stand, so its creator can only change them
+ * Fee sharing. Admins approve an idea with its settings as they stand, so its creator can only change them
  * before approval. After that only an admin can, and the spend card shows what's about to be launched either way.
  */
 export function canEditIdeaSettings(actor: Actor, idea: IdeaOrigin & IdeaAuthor & Pick<Proposal, "status">): boolean {

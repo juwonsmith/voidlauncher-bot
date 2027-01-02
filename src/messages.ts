@@ -2,7 +2,7 @@ import type { InlineKeyboardButton } from "telegraf/types";
 import { config } from "./config.js";
 import { NO_FEE_SHARES } from "./feeShares.js";
 import { launchpadSupportsMode } from "./launchPolicy.js";
-import { effectiveCashback, effectiveFeeShares } from "./launchSettings.js";
+import { cashbackNote, effectiveFeeShares } from "./launchSettings.js";
 import { ROBINHOOD_EXPLORER_URL } from "./launchpads/robinhoodChain.js";
 import { evmNativeSymbol, isEvmLaunchpad, type CoinIdeaInput, type LaunchResult, type Proposal } from "./types.js";
 
@@ -84,11 +84,9 @@ export function proposalMessage(proposal: Proposal, heading = "New Coin Idea"): 
         }</b> of every trade`
       : undefined,
     proposal.launchpad === "pumpfun"
-      ? `&#127873; Cashback: <b>${effectiveCashback(proposal) ? "Enabled" : "Off"}</b>`
-      : undefined,
-    proposal.launchpad === "pumpfun"
       ? `&#129309; Fee Share: <b>${feeShareLabel(proposal)}</b>`
       : undefined,
+    cashbackNote(proposal),
     proposal.customCaPattern
       ? `&#129689; Custom CA: <b>${proposal.customCaPosition === "start" ? "starts" : "ends"} with ${escapeHtml(
           proposal.customCaPattern
@@ -148,10 +146,7 @@ export function proposalKeyboard(proposal: Proposal, options: { apiLaunch?: bool
   }
 
   if (proposal.launchpad === "pumpfun" && proposal.status !== "launched" && proposal.status !== "rejected") {
-    rows.push([
-      { text: effectiveCashback(proposal) ? "Cashback: On" : "Cashback: Off", callback_data: `cashback_toggle:${proposal.id}` },
-      { text: "Fees", callback_data: `fees_menu:${proposal.id}` }
-    ]);
+    rows.push([{ text: "Fees", callback_data: `fees_menu:${proposal.id}` }]);
   }
 
   if (proposal.status === "pending" || proposal.status === "approved") {
@@ -178,7 +173,6 @@ export function commandHelpMessage(): string {
     "<code>/approve &lt;id&gt;</code> - approve an idea from this group",
     "<code>/reject &lt;id&gt; reason</code> - reject an idea from this group",
     "<code>/launchgroup &lt;id&gt;</code> - launch with the group wallet",
-    "<code>/cashback &lt;id&gt; on|off</code> - set Pump.fun cashback (creator: until approval)",
     "<code>/setfees &lt;id&gt; none|creator|wallet:bps,...</code> - set Pump.fun fee sharing (creator: until approval)",
     "<code>/feesettings &lt;id&gt;</code> - show Pump.fun fee settings",
     "<code>/retryfees &lt;id&gt;</code> - set up fee sharing again after a launch where it failed",

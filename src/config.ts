@@ -19,10 +19,6 @@ const envSchema = z.object({
     .default("true")
     .transform((value) => value.toLowerCase() !== "false"),
   PUMPFUN_SIGNER_PRIVATE_KEY: z.string().optional(),
-  PUMPFUN_CASHBACK: z
-    .string()
-    .default("false")
-    .transform((value) => value.toLowerCase() === "true"),
   PUMPFUN_FEE_SHARES: z.string().default(""),
   PLATFORM_TREASURY_WALLET: z.string().default(""),
   PLATFORM_FEE_SOL: z.coerce.number().min(0).default(0),
