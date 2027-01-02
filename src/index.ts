@@ -98,6 +98,8 @@ import {
   wizardQuestionMessage
 } from "./messages.js";
 import { parseIdea, validateIdea } from "./parser.js";
+import { isLaunchCaption, launchCommandKind, parseOneShot } from "./oneShot.js";
+import { launchCardKeyboard, launchCardText, oneShotUsage, type CardPlace, type CardStage } from "./launchCard.js";
 import { parseDecimalAmount } from "./amounts.js";
 import { dexPaymentsInFlight, registerDexPaid } from "./dexPaid.js";
 import { normalizeFeeShareSetting } from "./feeShares.js";
@@ -113,6 +115,7 @@ import {
   getOrCreateRobinhoodWallet,
   getEthBalance,
   getPumpPortalApiKey,
+  hasGroupLaunchWallet,
   getRobinhoodWalletSecret,
   getSolBalance,
   getWalletSecretBase58,
@@ -139,6 +142,8 @@ import {
   launchJobRefusal,
   launchRefusal,
   launchStateRefusal,
+  launchpadSupportsMode,
+  skipsApproval,
   type Actor,
   type LaunchMode
 } from "./launchPolicy.js";
@@ -189,6 +194,12 @@ function retryRateLimits(telegram: Telegraf["telegram"], limits: { attempts: num
 const drafts = new Map<string, Draft>();
 const rejectionDrafts = new Map<string, RejectionDraft>();
 const activeLaunches = new Set<string>();
+/**
+ * The live card of each one-message launch, by idea. Only for looks: a card the bot has forgotten (a restart, or the
+ * oldest past the limit) keeps its buttons, and its launch is reported in ordinary messages like any other.
+ */
+const launchCards = new Map<number, LaunchCard>();
+const MAX_LAUNCH_CARDS = 1_000;
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 const startedAt = new Date();
 let databaseHealthy = false;
@@ -251,6 +262,13 @@ interface Draft {
   touchedAt: number;
 }
 
+interface LaunchCard extends CardPlace {
+  chatId: string;
+  messageId: number;
+  /** A picture with a caption, rather than a text message. */
+  hasPhoto: boolean;
+}
+
 interface RejectionDraft {
   proposalId: number;
   promptMessageId?: number;
@@ -261,7 +279,8 @@ bot.use(async (ctx, next) => {
   const chatId = ctx.chat?.id ?? "unknown-chat";
   const fromId = ctx.from?.id ?? "unknown-user";
   // Only a command's name: what people write in their chats and DMs stays out of the logs.
-  const command = "message" in ctx.update && "text" in ctx.update.message ? /^\/\w+/.exec(ctx.update.message.text)?.[0] : undefined;
+  const sent = "message" in ctx.update ? (ctx.update.message as { text?: string; caption?: string }) : undefined;
+  const command = /^\/\w+/.exec(sent?.text ?? sent?.caption ?? "")?.[0];
   const isGroupMigration =
     "message" in ctx.update && ("migrate_to_chat_id" in ctx.update.message || "migrate_from_chat_id" in ctx.update.message);
   const limit = isGroupMigration ? undefined : rateLimit(String(chatId), String(fromId));
@@ -730,6 +749,13 @@ bot.on("text", async (ctx, next) => {
   if (answered) await safeDeleteWizardInput(ctx, ctx.message.message_id);
 });
 
+// `/launch ...` as a picture's caption. Before the wizard's own picture step: a command always means itself.
+bot.on(["photo", "document"], async (ctx, next) => {
+  const caption = "caption" in ctx.message ? ctx.message.caption : undefined;
+  if (!isLaunchCaption(caption, ctx.me)) return next();
+  await handleLaunchCommand(ctx, caption!);
+});
+
 bot.on("photo", async (ctx, next) => {
   const draft = draftFor(draftKey(ctx));
   if (!draft || draft.step !== "image" || !isWizardReply(ctx, draft)) return next();
@@ -741,13 +767,8 @@ bot.on("photo", async (ctx, next) => {
 bot.on("document", async (ctx, next) => {
   const draft = draftFor(draftKey(ctx));
   if (!draft || draft.step !== "image" || !isWizardReply(ctx, draft)) return next();
-  const { file_id: fileId, mime_type: type, file_size: size } = ctx.message.document;
-  const problem = !/^image\/(png|jpeg|webp|gif)$/.test(type ?? "")
-    ? "That file isn't a PNG, JPG, WebP or GIF image."
-    : size && size > config.MAX_IMAGE_BYTES
-      ? `Image is too large. Max ${config.MAX_IMAGE_BYTES.toLocaleString()} bytes.`
-      : undefined;
-  await answerWithImage(ctx, draft, ctx.message.message_id, fileId, problem);
+  const { document } = ctx.message;
+  await answerWithImage(ctx, draft, ctx.message.message_id, document.file_id, imageFileProblem(document));
 });
 
 // A group that upgrades to a supergroup gets a new chat id; its ideas move with it. Only Telegram can send these.
@@ -900,6 +921,7 @@ bot.command("approve", async (ctx) => {
     const { proposal, approved } = await approveProposal(id, ctx.from.id);
     if (!proposal) return void (await ctx.reply(`Proposal #${id} not found.`));
     if (!approved) return void (await ctx.reply(alreadyDecided(proposal)));
+    await updateLaunchCard(id, "ready");
     audit(ctx, "proposal_approved", id, { launchpad: proposal.launchpad, devBuySol: proposal.devBuySol ?? config.DEFAULT_DEV_BUY_SOL });
 
     const nextStep =
@@ -929,19 +951,13 @@ bot.command("reject", async (ctx) => {
   if (!proposal) return ctx.reply(`Proposal #${id} not found.`);
   if (proposal.status !== "rejected") return ctx.reply(notRejectedMessage(proposal));
   await cancelCustomCaIfRejected(proposal);
+  await updateLaunchCard(id, "rejected");
   audit(ctx, "proposal_rejected", id, { reason });
 
   return ctx.reply(`❌ <b>Rejected proposal #${id}</b>\n${escapeHtml(reason)}`, telegramReplyOptions);
 });
 
-bot.command("launch", async (ctx) => {
-  if (!requireAdmin(ctx.from.id)) return ctx.reply(API_LAUNCH_REFUSED);
-
-  const id = parseIdArg(ctx.message.text);
-  if (!id) return ctx.reply("Usage: /launch <proposal_id>");
-
-  await confirmFromCommand(ctx, "api", id);
-});
+bot.command("launch", (ctx) => handleLaunchCommand(ctx, ctx.message.text));
 
 bot.command("launchgroup", async (ctx) => {
   if (ctx.chat?.type !== "group" && ctx.chat?.type !== "supergroup") {
@@ -1427,7 +1443,7 @@ bot.action(/^confirm_launch:(api|group|personal):(\d+)$/, async (ctx) => {
     await safeAnswerCallback(ctx, "Chat missing.");
     return;
   }
-  if (proposal.status !== "approved") {
+  if (proposal.status !== "approved" && !(proposal.status === "pending" && skipsApproval(mode, ctx.from?.id, proposal))) {
     await safeAnswerCallback(ctx, proposal.status === "pending" ? `Proposal #${id} must be approved first.` : `Proposal #${id} is ${proposal.status}.`);
     return;
   }
@@ -1459,6 +1475,8 @@ bot.action(/^confirm_launch:(api|group|personal):(\d+)$/, async (ctx) => {
   await safeAnswerCallback(ctx, `Queued job #${job.id}.`);
   // The card has done its job: Cancel can't stop this any more, so it shouldn't look like it can.
   await ctx.editMessageReplyMarkup(undefined).catch(() => undefined);
+  // Before the worker starts, so "queued" can't land on the card after "launching".
+  if (await updateLaunchCard(id, "queued", { inChat: String(ctx.chat.id) })) return void launchJobWorker.run();
   await ctx.reply(
     `🧾 <b>Launch queued</b>\nJob: <code>${job.id}</code>\nProposal: <code>${id}</code>\nMode: <b>${escapeHtml(mode)}</b>`,
     telegramReplyOptions
@@ -1474,7 +1492,10 @@ bot.action(/^cancel_launch:(\d+)$/, async (ctx) => {
   // This card may not be the only one: someone can have confirmed on another.
   const outcome = await cancelQueuedLaunch(proposal.id);
   if (outcome === "running") return safeAnswerCallback(ctx, `#${proposal.id} is already launching, so it can't be cancelled.`);
-  if (outcome === "cancelled") audit(ctx, "launch_job_cancelled", proposal.id);
+  if (outcome === "cancelled") {
+    audit(ctx, "launch_job_cancelled", proposal.id);
+    await updateLaunchCard(proposal.id, "ready");
+  }
   await safeAnswerCallback(ctx, "Cancelled.");
   await ctx.editMessageReplyMarkup(undefined).catch(() => undefined);
   await ctx.reply(outcome === "cancelled" ? `Launch #${proposal.id} was queued and has been cancelled.` : `Launch #${proposal.id} cancelled.`);
@@ -1491,6 +1512,7 @@ bot.action(/^cashback_toggle:(\d+)$/, async (ctx) => {
   audit(ctx, "cashback_updated", proposal.id, { enabled });
   await announceSettingsChange(ctx, updated);
   await safeAnswerCallback(ctx, enabled ? "Cashback enabled." : "Cashback disabled.");
+  if (pressedOnLaunchCard(ctx, proposal.id)) return;
   await ctx.reply(feeSettingsMessage(updated), telegramReplyOptions);
 });
 
@@ -1560,6 +1582,24 @@ bot.action(/^fees_set:(\d+):(.+)$/, async (ctx) => {
   await announceSettingsChange(ctx, updated);
   await safeAnswerCallback(ctx, "Fee settings updated.");
   await ctx.reply(feeSettingsMessage(updated), telegramReplyOptions);
+});
+
+// Takes back an idea that hasn't launched, so a typo in a one-message launch doesn't sit in the admins' review list.
+bot.action(/^launch_discard:(\d+)$/, async (ctx) => {
+  if (!pressedButtonIsOnMessage(ctx)) return safeAnswerCallback(ctx, BUTTON_NOT_ON_MESSAGE);
+  const id = Number(ctx.match[1]);
+  const existing = await getProposal(id);
+  if (!existing) return safeAnswerCallback(ctx, "Proposal not found.");
+  if (!canCancelConfirmation(await actorFrom(ctx), existing)) return safeAnswerCallback(ctx, "Only its creator or an admin can discard this.");
+  if (await getActiveLaunchJob(id)) return safeAnswerCallback(ctx, `#${id} is queued or launching, so it can't be discarded now.`);
+  const proposal = await rejectProposal(id, `Discarded by ${ctx.from.id === existing.createdBy ? "its creator" : "an admin"}.`);
+  if (proposal?.status !== "rejected") return safeAnswerCallback(ctx, `Proposal #${id} is ${proposal?.status ?? "gone"}.`);
+  await cancelCustomCaIfRejected(proposal);
+  audit(ctx, "proposal_discarded", id);
+  await safeAnswerCallback(ctx, "Discarded.");
+  if (await updateLaunchCard(id, "discarded")) return;
+  await ctx.editMessageReplyMarkup(undefined).catch(() => undefined);
+  await ctx.reply(`#${id} is discarded.`);
 });
 
 bot.action(/^reject_prompt:(\d+)$/, async (ctx) => {
@@ -1832,8 +1872,110 @@ async function assertCanSubmitIdea(creatorId: number): Promise<void> {
   if (requireAdmin(creatorId)) return;
   const pending = await countPendingProposalsByCreator(creatorId);
   if (pending >= MAX_PENDING_IDEAS_PER_CREATOR) {
-    throw new Error(`You already have ${pending} ideas waiting for review. Wait for those, or ask an admin to reject some.`);
+    throw new Error(`You already have ${pending} ideas waiting for review. Launch or discard one, or ask an admin to reject some.`);
   }
+}
+
+/** `/launch 42` launches an idea from the bot's own wallet. Anything else after it is a coin to launch in one message. */
+async function handleLaunchCommand(ctx: Context, text: string): Promise<void> {
+  const kind = launchCommandKind(text);
+  if (kind === "usage") return void (await ctx.reply(oneShotUsage(), telegramReplyOptions));
+  if (typeof kind === "object") {
+    if (!requireAdmin(ctx.from?.id)) return void (await ctx.reply(API_LAUNCH_REFUSED));
+    return confirmFromCommand(ctx, "api", kind.proposalId);
+  }
+
+  try {
+    const from = ctx.from;
+    if (!from) throw new Error("I could not identify the sender.");
+    const picture = pictureFor(ctx);
+    if (picture?.problem) throw new Error(picture.problem);
+    const idea = parseOneShot(text, picture && `telegram:${picture.fileId}`);
+    assertLaunchpadOn(idea.launchpad);
+    if (!idea.image) throw new Error("Add the coin's picture: send it with this message as its caption, or reply to a picture with /launch.");
+    if (idea.pumpfunFeeShares !== undefined) idea.pumpfunFeeShares = normalizeFeeShareSetting(idea.pumpfunFeeShares);
+    const place: CardPlace = { inGroup: isGroupChat(ctx), hasCreator: !senderChatOf(ctx) };
+    if (!place.inGroup && !launchpadSupportsMode("personal", idea.launchpad)) {
+      throw new Error(`${idea.launchpad === "bonk" ? "Bonk" : "Bags"} coins launch from a group's wallet. Send this in your group instead.`);
+    }
+    if (place.hasCreator) await assertCanSubmitIdea(from.id);
+    // Fetching the picture can take a while, and updates are handled in batches: don't hold up other chats.
+    inBackground(ctx, "one_shot_failed", () => createOneShot(ctx, idea, from, place));
+  } catch (error) {
+    await ctx.reply(formatError(error), telegramReplyOptions);
+  }
+}
+
+async function createOneShot(ctx: Context, idea: CoinIdeaInput, from: NonNullable<Context["from"]>, place: CardPlace): Promise<void> {
+  // Checked before the idea exists, so a picture that can't launch leaves nothing behind to clean up.
+  await testLaunchImageFetch({ ...idea, id: 0, status: "pending", createdBy: from.id, createdAt: "" });
+  let proposal = await createProposal(idea, from.id, from.username, String(ctx.chat!.id));
+  audit(ctx, "one_shot_submitted", proposal.id, { launchpad: proposal.launchpad });
+  // An admin would only be approving their own message. Spending still takes their Confirm on the spend card.
+  if (place.inGroup && canManageIdea(await actorFrom(ctx), proposal)) {
+    const decided = await approveProposal(proposal.id, from.id);
+    if (decided.approved) audit(ctx, "proposal_approved", proposal.id, { launchpad: proposal.launchpad, oneShot: true });
+    proposal = decided.proposal ?? proposal;
+  }
+  await postLaunchCard(ctx, proposal, place);
+}
+
+async function postLaunchCard(ctx: Context, proposal: Proposal, place: CardPlace): Promise<void> {
+  const text = launchCardText(proposal, "ready", place);
+  const reply_markup = { inline_keyboard: launchCardKeyboard(proposal, "ready", place) };
+  const picture = proposal.image!.startsWith("telegram:") ? proposal.image!.slice("telegram:".length) : proposal.image!;
+  // A picture sent as a file can't be sent on as a photo, and Telegram can't fetch every link. The card works without.
+  const withPhoto = await ctx.replyWithPhoto(picture, { caption: text, parse_mode: "HTML", reply_markup }).catch((error) => {
+    logInfo("launch_card_without_photo", { proposalId: proposal.id, reason: errorTextOf(error).slice(0, 200) });
+    return undefined;
+  });
+  const message = withPhoto ?? (await ctx.reply(text, { ...telegramReplyOptions, reply_markup }));
+  if (launchCards.size >= MAX_LAUNCH_CARDS) launchCards.delete(launchCards.keys().next().value!);
+  launchCards.set(proposal.id, { ...place, chatId: String(ctx.chat!.id), messageId: message.message_id, hasPhoto: Boolean(withPhoto) });
+}
+
+/**
+ * Shows how far a one-message launch has got on its card. True when the card shows it (in `inChat`, if given), so the
+ * caller needn't post it too. Never throws: a card that can't be edited must not get in the way of a launch.
+ */
+async function updateLaunchCard(proposalId: number, stage: CardStage, options: { inChat?: string; result?: LaunchResult } = {}): Promise<boolean> {
+  const card = launchCards.get(proposalId);
+  if (!card) return false;
+  try {
+    const proposal = await getProposal(proposalId);
+    if (!proposal) return false;
+    const text = launchCardText(proposal, stage, card, options.result);
+    const extra = { parse_mode: "HTML" as const, reply_markup: { inline_keyboard: launchCardKeyboard(proposal, stage, card, options.result) } };
+    if (card.hasPhoto) await bot.telegram.editMessageCaption(card.chatId, card.messageId, undefined, text, extra);
+    else await bot.telegram.editMessageText(card.chatId, card.messageId, undefined, text, { ...telegramReplyOptions, ...extra });
+  } catch (error) {
+    if (!/message is not modified/i.test(errorTextOf(error))) {
+      logInfo("launch_card_not_updated", { proposalId, stage, reason: errorTextOf(error).slice(0, 200) });
+      return false;
+    }
+  }
+  if (stage === "live" || stage === "rejected" || stage === "discarded") launchCards.delete(proposalId);
+  return options.inChat === undefined || options.inChat === card.chatId;
+}
+
+function pressedOnLaunchCard(ctx: Context, proposalId: number): boolean {
+  const card = launchCards.get(proposalId);
+  return card !== undefined && card.messageId === ctx.callbackQuery?.message?.message_id && card.chatId === String(ctx.chat?.id);
+}
+
+/** The picture a command came with: the message's own, or the one it replies to. */
+function pictureFor(ctx: Context): { fileId: string; problem?: string } | undefined {
+  type WithPicture = {
+    photo?: { file_id: string; width: number; height: number; file_size?: number }[];
+    document?: { file_id: string; mime_type?: string; file_size?: number };
+  };
+  const message = "message" in ctx.update ? (ctx.update.message as WithPicture & { reply_to_message?: WithPicture }) : undefined;
+  for (const source of [message, message?.reply_to_message]) {
+    const photo = source?.photo?.at(-1);
+    if (photo) return { fileId: photo.file_id, problem: validateTelegramPhotoMeta(photo) };
+    if (source?.document) return { fileId: source.document.file_id, problem: imageFileProblem(source.document) };
+  }
+  return undefined;
 }
 
 async function replyProposalCard(ctx: Context, proposal: Proposal, title: string): Promise<void> {
@@ -1884,6 +2026,7 @@ function ideaSettingsLines(proposal: Proposal): string[] {
 
 /** An edit made from somewhere else, such as the creator's DM, still shows up where the admins are looking. */
 async function announceSettingsChange(ctx: Context, proposal: Proposal): Promise<void> {
+  await updateLaunchCard(proposal.id, "ready");
   if (!proposal.chatId || proposal.chatId === String(ctx.chat?.id)) return;
   await bot.telegram
     .sendMessage(proposal.chatId, [`<b>Settings changed on #${proposal.id}</b> (${escapeHtml(proposal.name)})`, ...ideaSettingsLines(proposal)].join("\n"), telegramReplyOptions)
@@ -1891,7 +2034,7 @@ async function announceSettingsChange(ctx: Context, proposal: Proposal): Promise
 }
 
 function notRejectedMessage(proposal: Proposal): string {
-  return proposal.status === "approved"
+  return proposal.status === "approved" || proposal.status === "pending"
     ? `A launch for #${proposal.id} is running, so it can't be rejected.`
     : `Proposal #${proposal.id} is ${proposal.status}, so it can't be rejected.`;
 }
@@ -1911,7 +2054,7 @@ function pressedButtonIsOnMessage(ctx: Context): boolean {
 async function confirmFromCommand(ctx: Context, mode: LaunchMode, id: number): Promise<void> {
   const proposal = await getProposal(id);
   if (!proposal) return void (await ctx.reply(`Proposal #${id} not found.`));
-  const refusal = launchRefusal(mode, await actorFrom(ctx), proposal, isGroupChat(ctx)) ?? spendCardRefusal(mode, proposal);
+  const refusal = launchRefusal(mode, await actorFrom(ctx), proposal, isGroupChat(ctx)) ?? spendCardRefusal(mode, proposal, senderChatOf(ctx) ? undefined : ctx.from?.id);
   if (refusal) return void (await ctx.reply(refusal));
   // Pricing an Elysium launch asks the chain a lot, and Telegraf reports a handler that takes 90 seconds as an error.
   inBackground(ctx, "spend_card_failed", () => sendLaunchConfirmation(ctx, mode, id));
@@ -1920,7 +2063,7 @@ async function confirmFromCommand(ctx: Context, mode: LaunchMode, id: number): P
 async function confirmFromButton(ctx: Context, mode: LaunchMode, id: number): Promise<void> {
   const proposal = await getProposal(id);
   if (!proposal) return void (await safeAnswerCallback(ctx, "Proposal not found."));
-  const refusal = launchRefusal(mode, await actorFrom(ctx), proposal, isGroupChat(ctx)) ?? spendCardRefusal(mode, proposal);
+  const refusal = launchRefusal(mode, await actorFrom(ctx), proposal, isGroupChat(ctx)) ?? spendCardRefusal(mode, proposal, senderChatOf(ctx) ? undefined : ctx.from?.id);
   if (refusal) return void (await safeAnswerCallback(ctx, refusal));
   await safeAnswerCallback(ctx, "Confirm spend first.");
   // Pricing an Elysium launch asks the chain a lot, and Telegraf reports a handler that takes 90 seconds as an error.
@@ -1928,8 +2071,8 @@ async function confirmFromButton(ctx: Context, mode: LaunchMode, id: number): Pr
 }
 
 /** Only offer a spend card for a launch that could go ahead: the confirm step and the live preflights refuse the rest. */
-function spendCardRefusal(mode: LaunchMode, proposal: Proposal): string | undefined {
-  const refusal = launchStateRefusal(mode, proposal);
+function spendCardRefusal(mode: LaunchMode, proposal: Proposal, actorId: number | undefined): string | undefined {
+  const refusal = launchStateRefusal(mode, proposal, actorId);
   if (refusal) return refusal;
   if (proposal.launchpad === "elysium" && !elysiumEnabled()) return "Elysium launches are off on this bot right now.";
   return undefined;
@@ -1943,12 +2086,38 @@ async function earlierLaunchWarning(proposalId: number): Promise<string[]> {
   return [attempt, "Check the wallet first. Confirming launches it again: a second coin, and a second spend.", ""];
 }
 
+/** Which wallet is about to pay, and what it still needs, so an empty one is noticed before Confirm rather than after. */
+async function personalWalletLines(ctx: Context, proposal: Proposal, minimum: number | undefined): Promise<string[]> {
+  const userId = String(ctx.from!.id);
+  const evm = isEvmLaunchpad(proposal.launchpad);
+  const wallet = evm ? await getOrCreateRobinhoodWallet("user", userId) : await getOrCreateWallet("user", userId);
+  const lines = ["", `Paying wallet: <code>${escapeHtml(wallet.address)}</code> (yours)`];
+  if (wallet.keyError) return [...lines, `&#9888; <b>Don't deposit here yet.</b> ${escapeHtml(wallet.keyError)}`];
+  if (minimum === undefined) return lines;
+  const readBalance = proposal.launchpad === "elysium" ? getHypeBalance : evm ? getEthBalance : getSolBalance;
+  // Only a courtesy: the launch checks the balance itself, so a slow network mustn't hold the card up.
+  const balance = await Promise.race([
+    readBalance(wallet.address).catch(() => undefined),
+    new Promise<undefined>((resolve) => setTimeout(resolve, 4_000, undefined).unref())
+  ]);
+  if (balance === undefined || balance >= minimum) return lines;
+  // Rounded up, so adding exactly this much is enough.
+  const missing = Math.ceil((minimum - balance) * 10_000) / 10_000;
+  return [...lines, `&#9888; <b>Add ${missing} ${evm ? evmNativeSymbol(proposal.launchpad) : "SOL"} to it before you confirm.</b>`];
+}
+
 async function sendLaunchConfirmation(ctx: Context, mode: LaunchMode, id: number): Promise<void> {
   const proposal = await getProposal(id);
   if (!proposal) return void (await ctx.reply(`Proposal #${id} not found.`));
   const active = await getActiveLaunchJob(id);
   if (active) return void (await ctx.reply(`A launch for #${id} is already ${active.status} (job #${active.id}). Wait for it to finish.`));
+  if (mode === "group" && !isEvmLaunchpad(proposal.launchpad) && !(await hasGroupLaunchWallet(String(ctx.chat!.id)))) {
+    return void (await ctx.reply("This group has no launch wallet yet. Make one with /groupwallet, add SOL to it, then launch again."));
+  }
+  // Nobody has checked this idea's picture yet: an approval would have.
+  if (proposal.status === "pending" && !launchCards.has(id)) await assertApprovalImageValid(proposal);
   const warning = await earlierLaunchWarning(id);
+  const payer = (minimum: number | undefined) => (mode === "personal" ? personalWalletLines(ctx, proposal, minimum) : Promise.resolve([]));
   if (proposal.launchpad === "elysium") {
     const planned = await planElysiumLaunch(proposal).then(
       (plan) => ({ plan, error: undefined }),
@@ -1973,6 +2142,7 @@ async function sendLaunchConfirmation(ctx: Context, mode: LaunchMode, id: number
         plan
           ? `Suggested wallet minimum: <b>${elysiumMinimumHype(plan).toFixed(4)} HYPE</b> (includes gas)`
           : `&#9888; Couldn't check the launch yet: ${escapeHtml(planned.error ?? "unknown error")}`,
+        ...(await payer(plan && elysiumMinimumHype(plan))),
         "",
         "Only continue if the metadata, image, wallet, and spend are correct."
       ].join("\n"),
@@ -2007,6 +2177,7 @@ async function sendLaunchConfirmation(ctx: Context, mode: LaunchMode, id: number
         `${robinhoodLaunchpadName()} launch fee: <b>${cost.launchFeeEth === undefined ? "couldn't be read right now" : `${cost.launchFeeEth} ETH`}</b>`,
         cost.platformFeeEth > 0 ? `Platform fee: <b>${cost.platformFeeEth} ETH</b>` : `Platform fee: <b>off</b>`,
         `Suggested wallet minimum: <b>${cost.minimumEth.toFixed(6)} ETH</b> (includes gas)`,
+        ...(await payer(cost.minimumEth)),
         "",
         "Only continue if the metadata, image, wallet, and spend are correct."
       ].join("\n"),
@@ -2051,6 +2222,7 @@ async function sendLaunchConfirmation(ctx: Context, mode: LaunchMode, id: number
       platformFeeSol > 0 ? `Platform fee: <b>${platformFeeSol} SOL</b>` : `Platform fee: <b>off</b>`,
       customCa ? `Custom CA fee: <b>${customFeeSol} SOL</b>` : undefined,
       `Required wallet minimum: <b>${minimumTotal.toFixed(6)} SOL</b>`,
+      ...(await payer(minimumTotal)),
       "",
       "Only continue if the metadata, image, wallet, and spend are correct."
     ]
@@ -2089,7 +2261,8 @@ async function executeLaunchJob(job: LaunchJob): Promise<void> {
   try {
     const proposal = await getProposal(job.proposalId);
     if (!proposal) throw new Error(`Proposal #${job.proposalId} not found.`);
-    if (proposal.status !== "approved") throw new Error(`Proposal #${job.proposalId} is ${proposal.status}; expected approved.`);
+    const allowed = proposal.status === "approved" || (proposal.status === "pending" && skipsApproval(job.mode, job.actorId, proposal));
+    if (!allowed) throw new Error(`Proposal #${job.proposalId} is ${proposal.status}; expected approved.`);
     const refusal = launchJobRefusal(job, proposal, requireAdmin(job.actorId));
     if (refusal) throw new Error(refusal);
 
@@ -2114,15 +2287,17 @@ async function executeLaunchJob(job: LaunchJob): Promise<void> {
     if (!config.DRY_RUN) await assertLaunchReady(proposal, job, payerAddress);
 
     // Only a courtesy: a launch shouldn't wait on, or fail over, a message Telegram won't take right now.
-    const progressMessage = await bot.telegram
-      .sendMessage(
-        job.chatId,
-        config.DRY_RUN
-          ? `🧪 <b>Running queued dry launch job #${job.id} for #${job.proposalId}...</b>`
-          : `&#9203; <b>Running queued launch job #${job.id} for #${job.proposalId}...</b>\nThis can take a moment while metadata uploads.`,
-        telegramReplyOptions
-      )
-      .catch((error) => void logError("launch_progress_message_failed", error, { jobId: job.id }));
+    const progressMessage = (await updateLaunchCard(job.proposalId, "launching", { inChat: job.chatId }))
+      ? undefined
+      : await bot.telegram
+          .sendMessage(
+            job.chatId,
+            config.DRY_RUN
+              ? `🧪 <b>Running queued dry launch job #${job.id} for #${job.proposalId}...</b>`
+              : `&#9203; <b>Running queued launch job #${job.id} for #${job.proposalId}...</b>\nThis can take a moment while metadata uploads.`,
+            telegramReplyOptions
+          )
+          .catch((error) => void logError("launch_progress_message_failed", error, { jobId: job.id }));
 
     const attemptId = await createLaunchAttempt({
       proposalId: proposal.id,
@@ -2143,6 +2318,7 @@ async function executeLaunchJob(job: LaunchJob): Promise<void> {
     // would launch a second coin and spend again. So these steps are tried on their own, and a failure is logged.
     launched = true;
     await recordLaunch(job, proposal, result, attemptId, payerAddress);
+    await updateLaunchCard(job.proposalId, result.dryRun ? "tested" : "live", { result });
     if (progressMessage) await bot.telegram.deleteMessage(job.chatId, progressMessage.message_id).catch(() => undefined);
     await bot.telegram
       .sendMessage(job.chatId, launchMessage(result, job.proposalId), {
@@ -2167,6 +2343,7 @@ async function executeLaunchJob(job: LaunchJob): Promise<void> {
       return false;
     });
     logError("launch_job_failed", error, { jobId: job.id, proposalId: job.proposalId, mode: job.mode, retryable, willRetry });
+    await updateLaunchCard(job.proposalId, error instanceof LaunchSentError ? "unconfirmed" : willRetry ? "retrying" : "stopped");
     await bot.telegram
       .sendMessage(
         job.chatId,
@@ -2624,6 +2801,12 @@ async function assertApprovalImageValid(proposal: Proposal): Promise<void> {
   console.log(`[approval:${proposal.id}] image validation OK: ${result}`);
 }
 
+function imageFileProblem(file: { mime_type?: string; file_size?: number }): string | undefined {
+  if (!/^image\/(png|jpeg|webp|gif)$/.test(file.mime_type ?? "")) return "That file isn't a PNG, JPG, WebP or GIF image.";
+  if (file.file_size && file.file_size > config.MAX_IMAGE_BYTES) return `Image is too large. Max ${config.MAX_IMAGE_BYTES.toLocaleString()} bytes.`;
+  return undefined;
+}
+
 function validateTelegramPhotoMeta(photo: { width: number; height: number; file_size?: number }): string | undefined {
   if (photo.file_size && photo.file_size > config.MAX_IMAGE_BYTES) {
     return `Image is too large. Max ${config.MAX_IMAGE_BYTES.toLocaleString()} bytes.`;
@@ -2671,6 +2854,8 @@ async function validateAndApproveFromButton(ctx: Context, id: number, adminId: n
   }
   audit(ctx, "proposal_approved", id, { launchpad: proposal.launchpad, devBuySol: proposal.devBuySol ?? config.DEFAULT_DEV_BUY_SOL });
 
+  const onCard = pressedOnLaunchCard(ctx, id);
+  if ((await updateLaunchCard(id, "ready")) && onCard) return;
   await replyProposalCard(ctx, proposal, "Approved");
 }
 
@@ -3301,6 +3486,7 @@ async function applyRejectionText(
     return;
   }
   await cancelCustomCaIfRejected(proposal);
+  await updateLaunchCard(proposal.id, "rejected");
   audit(ctx, "proposal_rejected", proposal.id, { reason });
 
   await ctx.reply(
@@ -3905,6 +4091,7 @@ async function launchBotWithRetry(): Promise<void> {
 
 async function setupBotCommands(): Promise<void> {
   await bot.telegram.setMyCommands([
+    { command: "launch", description: "Launch a coin in one message" },
     { command: "idea", description: "Open the coin idea wizard" },
     ...(customCaEnabled ? [{ command: "customca", description: "Custom CA prices and tips" }] : []),
     { command: "commands", description: "Show bot commands" },

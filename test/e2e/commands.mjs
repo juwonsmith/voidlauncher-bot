@@ -87,6 +87,7 @@ const PAIR_TOKEN = `0x${crypto.randomBytes(20).toString("hex")}`;
 const FEE_WALLET = bs58.encode(nacl.sign.keyPair().publicKey);
 // Errors this run causes on purpose. Anything else in the bot's error log fails it.
 const EXPECTED_ERRORS = new Set([
+  "one_shot_failed", // a one-message launch whose picture Telegram no longer has
   "approve_failed", // an idea whose uploaded image Telegram no longer has
   "group_export_check_failed", // /exportgroupwallet for a chat Telegram doesn't know
   "launch_result_message_failed" // a launch result Telegram keeps refusing, on purpose
@@ -231,6 +232,7 @@ function serveFile(route, res) {
   return res.end("not found");
 }
 
+const withPhotos = new Set();
 const telegram = http.createServer(async (req, res) => {
   let body = "";
   for await (const chunk of req) body += chunk;
@@ -286,21 +288,36 @@ const telegram = http.createServer(async (req, res) => {
       }, 400);
       return;
     }
+    case "sendPhoto":
+    case "editMessageCaption":
+      // A card with a picture: its caption is checked and searched like any message's text.
+      payload.text = payload.caption;
+    // falls through
     case "sendMessage":
     case "editMessageText": {
-      const problem = deliveryProblem(payload);
+      const sends = method === "sendMessage" || method === "sendPhoto";
+      const edited = sends ? undefined : withPhotos.has(payload.message_id);
+      const problem =
+        edited !== undefined && edited !== (method === "editMessageCaption")
+          ? `Bad Request: there is no ${edited ? "text" : "caption"} in the message to edit`
+          : method === "sendPhoto" && String(payload.photo).startsWith("file-")
+            ? "Bad Request: can't use file of type Document as Photo"
+            : payload.caption !== undefined && visibleText(payload).length > 1024
+              ? "Bad Request: message caption is too long"
+              : deliveryProblem(payload);
       if (problem) {
         call.failed = true;
         call.error = problem;
         return bad(res, problem);
       }
       call.result = {
-        message_id: method === "sendMessage" ? ++nextMessageId : payload.message_id,
+        message_id: sends ? ++nextMessageId : payload.message_id,
         date: now(),
         chat: chat(payload.chat_id),
         text: payload.text,
         ...(payload.reply_markup ? { reply_markup: payload.reply_markup } : {})
       };
+      if (method === "sendPhoto") withPhotos.add(call.result.message_id);
       return ok(res, call.result);
     }
     case "answerCallbackQuery": {
@@ -375,13 +392,21 @@ function sendText(from, chatId, text, options = {}) {
   push({ message: message(from, chatId, { text, ...entities }, options) }, `${who(from)} in ${where(chatId)}: "${firstLine}"`);
   return mark;
 }
-function sendPhoto(from, chatId, { fileId, width = 512, height = 512, size = 40_000, replyTo } = {}) {
+function sendPhoto(from, chatId, { fileId, width = 512, height = 512, size = 40_000, replyTo, caption } = {}) {
   const mark = calls.length;
   const photo = [
     { file_id: `${fileId}-thumb`, file_unique_id: `${fileId}-t`, width: 90, height: 90, file_size: 1_000 },
     { file_id: fileId, file_unique_id: `${fileId}-u`, width, height, file_size: size }
   ];
-  push({ message: message(from, chatId, { photo }, { replyTo }) }, `${who(from)} in ${where(chatId)}: a ${width}x${height} photo (${size} bytes)`);
+  push({ message: message(from, chatId, { photo, ...(caption === undefined ? {} : { caption }) }, { replyTo }) }, `${who(from)} in ${where(chatId)}: a ${width}x${height} photo (${size} bytes)`);
+  return mark;
+}
+/** A command in reply to someone's picture. */
+function sendReplyToPhoto(from, chatId, text) {
+  const mark = calls.length;
+  const photo = [{ file_id: "replied-logo", file_unique_id: "rl", width: 512, height: 512, file_size: 40_000 }];
+  const replied = { message_id: ++nextMessageId, date: now(), chat: chat(chatId), from: user(from), photo };
+  push({ message: message(from, chatId, { text, entities: [{ type: "bot_command", offset: 0, length: text.split(/\s/)[0].length }], reply_to_message: replied }) }, `${who(from)} replies to a picture with "${text.split("\n")[0]}"`);
   return mark;
 }
 /** A button press. A real one comes from a message showing the button; `forged` sends the data on a message without it. */
@@ -426,7 +451,7 @@ async function waitFor(mark, predicate, label, timeoutMs = 20_000) {
   if (!found) throw new Error(`timed out waiting for ${label}`);
   return found;
 }
-const isOut = (c) => c.method === "sendMessage" || c.method === "editMessageText";
+const isOut = (c) => ["sendMessage", "editMessageText", "sendPhoto", "editMessageCaption"].includes(c.method);
 const inChat = (chatId) => (c) => isOut(c) && Number(c.payload.chat_id) === chatId;
 const answerTo = (id) => (c) => c.method === "answerCallbackQuery" && c.payload.callback_query_id === id;
 const textOf = (call) => String(call?.payload?.text ?? "");
@@ -437,7 +462,7 @@ const buttonsOf = (call) => (call?.payload?.reply_markup?.inline_keyboard ?? [])
 const linksOf = (call) => (call?.payload?.reply_markup?.inline_keyboard ?? []).flat().map((button) => button.url).filter(Boolean);
 const idOf = (text) => Number(String(text).match(/(?<!&)#(\d+)/)?.[1]) || undefined;
 const addressIn = (call) => textOf(call).match(/Address: <code>([^<]+)<\/code>/)?.[1];
-const messageIdOf = (call) => (call?.method === "sendMessage" ? call.result?.message_id : call?.payload?.message_id);
+const messageIdOf = (call) => (["sendMessage", "sendPhoto"].includes(call?.method) ? call.result?.message_id : call?.payload?.message_id);
 
 /** After `mark`, a message (or edit) in the chat that matches; one that Telegram refused counts as a failure. */
 async function expectAfter(name, mark, chatId, matcher, timeout = 15_000) {
@@ -487,7 +512,7 @@ async function submitIdea(name, from, chatId, launchpad, ideaName, symbol, optio
 }
 
 /** A spend card, then Confirm on it: queued, then the dry run's result. Returns the result message. */
-async function launchDry(name, from, chatId, command, mode, id, ideaName, cardMatcher) {
+async function launchDry(name, from, chatId, command, mode, id, ideaName, cardMatcher, queuedNotice = "Launch queued") {
   const card = await expectReply(`${name}: the spend card`, from, chatId, command, "Confirm Launch Spend", { timeout: 25_000 });
   if (!card || card.failed) return undefined;
   if (cardMatcher) for (const [label, matcher] of cardMatcher) check(`${name}: the card ${label}`, matches(textOf(card), matcher), textOf(card));
@@ -495,7 +520,7 @@ async function launchDry(name, from, chatId, command, mode, id, ideaName, cardMa
   const { mark, id: queryId } = tap(from, chatId, `confirm_launch:${mode}:${id}`, { messageId: card.result.message_id });
   const answer = await maybeFind(mark, answerTo(queryId), 12_000);
   check(`${name}: Confirm queues a job`, textOf({ payload: answer?.payload }).startsWith("Queued job #"), answer?.payload.text ?? "never answered");
-  await expectAfter(`${name}: the queued notice`, mark, chatId, "Launch queued");
+  await expectAfter(`${name}: the queued notice`, mark, chatId, queuedNotice);
   return expectAfter(`${name}: the dry run reports what it would launch`, mark, chatId, `Would launch ${ideaName}`, 30_000);
 }
 
@@ -961,7 +986,7 @@ await scenario("launching every launchpad (DRY_RUN)", async () => {
   await expectReply("/launchgroup on an idea that already launched is refused up front", U.admin, A, `/launchgroup ${LAUNCHED}`, (t) => !t.includes("Confirm Launch Spend"), { timeout: 20_000 });
   await refusedButton("Confirm on an idea that already launched says so", U.admin, A, `confirm_launch:group:${LAUNCHED}`, `Proposal #${LAUNCHED} is launched.`);
 
-  await refused("/launch with no id shows its usage", U.operator, U.operator, "/launch", "Usage: /launch <proposal_id>");
+  await refused("/launch with an id that doesn't exist says so", U.operator, U.operator, "/launch 999999", "Proposal #999999 not found.");
   await refused("/launchgroup with no id shows its usage", U.admin, A, "/launchgroup", "Usage: /launchgroup <proposal_id>");
   await refused("/launchme with no id shows its usage", U.creator, U.creator, "/launchme", "Usage: /launchme <proposal_id>");
   await refused("/launchme with an id that doesn't exist says so", U.creator, U.creator, "/launchme 999999", "Proposal #999999 not found.");
@@ -1589,6 +1614,92 @@ await scenario("buttons pressed by the wrong people or sent without their messag
   const answer = await maybeFind(unknown.mark, answerTo(unknown.id), 5_000);
   info(`a button whose data no handler knows ("no_such_button:1") ${answer ? `is answered: "${answer.payload.text ?? ""}"` : "is never answered, so the client spins until it times out"}`);
   taps.pop(); // reported above, not by the audit
+});
+
+// ======================================================================================== one-message launches
+await scenario("launching in one message", async () => {
+  const launch = (from, chatId, caption, photo = {}) => sendPhoto(from, chatId, { fileId: "shot-logo", ...photo, caption });
+  const card = async (name, mark, chatId, matcher = "READY") => {
+    const call = await expectAfter(name, mark, chatId, matcher, 20_000);
+    return { call, id: idOf(textOf(call)), messageId: call?.result?.message_id, buttons: buttonsOf(call) };
+  };
+  const row = async (id) => (await pglite.query("SELECT * FROM proposals WHERE id = $1", [id])).rows[0];
+
+  await expectReply("/launch on its own explains itself", U.member, A, "/launch", "ONE-MESSAGE LAUNCH");
+  await expectReply("a launch without a picture asks for one", U.member, A, "/launch Void Cat $VCAT", "Add the coin's picture");
+  await expectAfter("an unclear ticker is refused", launch(U.member, A, "/launch Void Cat"), A, "Put the ticker after the name");
+  await expectAfter("a picture that's too small is refused", launch(U.member, A, "/launch Void Cat $VCAT", { width: 100, height: 100 }), A, "too small");
+  await expectAfter("a picture Telegram no longer has leaves no idea behind", launch(U.member, A, "/launch Gone Cat $GCAT", { fileId: "gone-logo" }), A, "Could not process that");
+  check("...none at all", (await pglite.query("SELECT id FROM proposals WHERE name = 'Gone Cat'")).rows.length === 0, JSON.stringify((await pglite.query("SELECT id, name, image, status, chat_id FROM proposals WHERE name = 'Gone Cat'")).rows));
+  await expectSilence("another bot's /launch is left alone", launch(U.member, A, "/launch@SomeOtherBot Void Cat $VCAT"), A, 1_500);
+  await expectAfter("Bonk in a DM points at the group", launch(U.member, U.member, "/launch bonk Void Cat $VCAT"), U.member, "launch from a group's wallet");
+
+  // A member, paying for it themself: no admin anywhere.
+  const own = await card("a member's picture and caption become a card", launch(U.member, A, "/launch Void Cat $VCAT buy:0.02"), A);
+  check("...with the coin's picture", own.call?.payload.photo === "shot-logo", own.call?.method);
+  check("...waiting for approval, as far as the group's wallet goes", (await row(own.id))?.status === "pending" && own.buttons.includes(`approve:${own.id}`) && !own.buttons.includes(`launch_group:${own.id}`), own.buttons.join(" "));
+  await refusedButton("another member can't launch it from their wallet", U.creator, A, `launch_me:${own.id}`, policy.PERSONAL_LAUNCH_REFUSED, { messageId: own.messageId });
+  await refusedButton("nor can an admin skip its approval", U.operator, A, `launch_me:${own.id}`, `Proposal #${own.id} must be approved first.`, { messageId: own.messageId });
+  await refusedButton("its creator can't use the group's wallet", U.member, A, `launch_group:${own.id}`, policy.ADMIN_ONLY, { messageId: own.messageId });
+  await refusedButton("...nor confirm a group launch", U.member, A, `confirm_launch:group:${own.id}`, policy.ADMIN_ONLY);
+  await refusedButton("...nor approve it", U.member, A, `approve:${own.id}`, policy.ADMIN_ONLY, { messageId: own.messageId });
+  await refusedButton("an admin can't confirm a group launch nobody approved", U.admin, A, `confirm_launch:group:${own.id}`, `Proposal #${own.id} must be approved first.`);
+  const toggled = await expectAnswer("cashback can be switched on the card", U.member, A, `cashback_toggle:${own.id}`, /^Cashback (en|dis)abled\.$/, { messageId: own.messageId });
+  const edited = await maybeFind(toggled.mark, (c) => c.method === "editMessageCaption" && c.payload.message_id === own.messageId, 5_000);
+  check("...which updates in place", Boolean(edited) && !edited.failed, edited?.error);
+
+  const pressed = await expectAnswer("My Wallet goes straight to the spend card", U.member, A, `launch_me:${own.id}`, "Confirm spend first.", { messageId: own.messageId });
+  const spend = await expectAfter("...which says whose wallet pays", pressed.mark, A, (t) => t.includes(`Confirm Launch Spend #${own.id}`) && t.includes("Paying wallet:") && t.includes("Dev buy: <b>0.02 SOL</b>"), 25_000);
+  await refusedButton("nobody else can confirm it", U.admin, A, `confirm_launch:personal:${own.id}`, policy.PERSONAL_LAUNCH_REFUSED, { messageId: spend?.result?.message_id });
+  const confirmed = await expectAnswer("its creator confirms, with no approval", U.member, A, `confirm_launch:personal:${own.id}`, /^Queued job #/, { messageId: spend?.result?.message_id });
+  await expectAfter("the dry run reports what it would launch", confirmed.mark, A, "Would launch Void Cat", 30_000);
+  const stages = calls.slice(confirmed.mark).filter((c) => c.method === "editMessageCaption" && c.payload.message_id === own.messageId).map((c) => textOf(c).match(/[▰▱]{4} {2}([A-Z ]+)/)?.[1]);
+  check("the card went from queued to launching to done", stages.join(" > ") === "QUEUED > LAUNCHING > TEST RUN DONE", stages.join(" > "));
+  const extra = calls.slice(confirmed.mark).filter((c) => c.method === "sendMessage" && inChat(A)(c) && /Launch queued|Running queued/.test(textOf(c)));
+  check("...instead of a message for each step", extra.length === 0, extra.map(describe).join(" | "));
+
+  // An admin approving it still opens the group's wallet.
+  const approved = await expectAnswer("an admin approves it on the card", U.admin, A, `approve:${own.id}`, "Approving...", { messageId: own.messageId });
+  const opened = await maybeFind(approved.mark, (c) => c.method === "editMessageCaption" && buttonsOf(c).includes(`launch_group:${own.id}`), 15_000);
+  check("...and the card offers the group's wallet", Boolean(opened) && !opened.failed, opened?.error);
+
+  // An admin's own message is its approval.
+  const admins = await card("an admin's launch, as a reply to a picture with everything in it", sendReplyToPhoto(U.admin, A, "/launch bonk Admin Cat $ACAT\nA cat with admin rights.\nx.com/acat t.me/acat https://acat.xyz\nbuy: 0.05"), A);
+  const stored = await row(admins.id);
+  check("...is approved as it's sent", stored?.status === "approved" && Number(stored?.approved_by) === U.admin && admins.buttons.includes(`launch_group:${admins.id}`), admins.buttons.join(" "));
+  check("...has all of it", stored?.launchpad === "bonk" && stored?.description === "A cat with admin rights." && stored?.twitter === "https://x.com/acat" && stored?.telegram === "https://t.me/acat" && stored?.website === "https://acat.xyz" && Number(stored?.dev_buy_sol) === 0.05, JSON.stringify(stored));
+  check("...and doesn't offer a personal Bonk launch", !admins.buttons.includes(`launch_me:${admins.id}`), admins.buttons.join(" "));
+  const hide = (from, to) => pglite.query("UPDATE wallets SET scope_id = $2 WHERE scope_id = $1", [from, to]);
+  await hide(String(A), "hidden");
+  await expectReply("a group with no wallet yet is told how to make one", U.admin, A, `/launchgroup ${admins.id}`, "Make one with /groupwallet");
+  await expectReply("...and making it is all it takes", U.admin, A, "/groupwallet", "Address:");
+  await launchDry("the admin's coin from the group wallet", U.admin, A, `/launchgroup ${admins.id}`, "group", admins.id, "Admin Cat", undefined, "QUEUED");
+  await pglite.query("DELETE FROM wallets WHERE scope_id = $1", [String(A)]);
+  await hide("hidden", String(A));
+
+  // A rejection still stops a launch that needs no approval.
+  const stoppedCard = await card("a stranger launches in a DM", launch(U.stranger, U.stranger, "/launch robinhood Dm Cat $DMCAT"), U.stranger);
+  check("...with only their own wallet on offer", stoppedCard.buttons.includes(`launch_me:${stoppedCard.id}`) && !stoppedCard.buttons.some((b) => /^(approve|launch_group)/.test(b)), stoppedCard.buttons.join(" "));
+  await expectReply("an operator rejects it", U.operator, U.operator, `/reject ${stoppedCard.id} not this one`, "Rejected proposal");
+  await refusedButton("...and it can't be launched any more", U.stranger, U.stranger, `launch_me:${stoppedCard.id}`, `Proposal #${stoppedCard.id} was rejected.`, { messageId: stoppedCard.messageId });
+  await refusedButton("...not even with an old Confirm", U.stranger, U.stranger, `confirm_launch:personal:${stoppedCard.id}`, `Proposal #${stoppedCard.id} is rejected.`);
+
+  // Discard, and a picture sent as a file.
+  const asFile = calls.length;
+  push({ message: message(U.member, A, { document: { file_id: "file-logo", file_unique_id: "fl", file_size: 40_000, mime_type: "image/png" }, caption: "/launch Typo Cta $TYPO" }) }, "a one-message launch with its picture as a file");
+  const typo = await maybeFind(asFile, (c) => c.method === "sendMessage" && inChat(A)(c) && textOf(c).includes("READY"), 20_000);
+  check("a picture sent as a file gets a card without the picture", Boolean(typo) && !typo.failed, calls.slice(asFile).filter(inChat(A)).map(describe).join(" | "));
+  const typoId = idOf(textOf(typo));
+  calls.filter((c) => c.method === "sendPhoto" && c.failed && c.payload.photo === "file-logo").forEach((c) => (c.failed = false)); // refused on purpose
+  await refusedButton("someone else can't discard it", U.creator, A, `launch_discard:${typoId}`, "Only its creator or an admin can discard this.", { messageId: typo?.result?.message_id });
+  const discarded = await expectAnswer("its creator discards it", U.member, A, `launch_discard:${typoId}`, "Discarded.", { messageId: typo?.result?.message_id });
+  await expectAfter("...and the card says so", discarded.mark, A, "DISCARDED");
+  check("...and it's out of the review list", (await row(typoId))?.status === "rejected");
+
+  // The same rule on an ordinary /idea.
+  const plain = await submitIdea("a member's /idea", U.member, A, "pumpfun", "Plain Cat", "PLCAT");
+  check("...offers Launch Me before approval", buttonsOf(plain.call).includes(`launch_me:${plain.id}`), buttonsOf(plain.call).join(" "));
+  await launchDry("an /idea nobody approved, from its creator's wallet", U.member, A, `/launchme ${plain.id}`, "personal", plain.id, "Plain Cat", [["says who pays", "Paying wallet:"]]);
 });
 
 await stopBot(phase1.child);

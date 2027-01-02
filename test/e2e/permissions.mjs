@@ -627,6 +627,10 @@ await scenario("anonymous admins and people posting as a channel", async () => {
   await refusedCommand("...and can't change its settings", GROUP_ANONYMOUS_BOT, GROUP_B, `/cashback ${anonIdea} on`, SETTINGS_REFUSED, asB);
   await refusedCommand("anonymous admins don't all share one personal wallet", GROUP_ANONYMOUS_BOT, GROUP_B, "/mywallet", policy.PERSONAL_NEEDS_ACCOUNT, asB);
   await refusedCommand("...or its fees", GROUP_ANONYMOUS_BOT, GROUP_A, "/claimmyfees", policy.PERSONAL_NEEDS_ACCOUNT, asA);
+  const noWallet = await say(GROUP_ANONYMOUS_BOT, GROUP_A, `/launchgroup ${anonIdea}`, asA);
+  check("a group with no launch wallet is told to make one first", noWallet.includes("/groupwallet"), noWallet.slice(0, 120));
+  // What /groupwallet would have made. The spend card never opens it.
+  await pglite.query("INSERT INTO wallets (scope, scope_id, address, encrypted_secret_key, provider, created_at) VALUES ('group_portal', $1, 'e2e-group-wallet', 'unused', 'pumpportal', NOW())", [String(GROUP_A)]);
   const card = await say(GROUP_ANONYMOUS_BOT, GROUP_A, `/launchgroup ${anonIdea}`, asA);
   check("an anonymous admin can still launch from their own group's wallet", card.includes("Confirm Launch Spend"), card.slice(0, 80));
 

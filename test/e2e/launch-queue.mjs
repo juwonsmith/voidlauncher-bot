@@ -48,6 +48,18 @@ const NO_RETRY = { retryDelayMs: 0, maxAttempts: 0 };
 
 const pending = await db.createProposal(idea(), 7, "seven", "-100");
 check("an idea nobody approved can't be queued", (await db.enqueueLaunchJob(job(pending.id))).reason === "not_approved");
+check("...nor from the bot's wallet", (await db.enqueueLaunchJob(job(pending.id, "api"))).reason === "not_approved");
+check("...nor by someone else from their own wallet", (await db.enqueueLaunchJob({ ...job(pending.id, "personal"), actorId: 8 })).reason === "not_approved");
+check("...nor by nobody in particular", (await db.enqueueLaunchJob({ ...job(pending.id, "personal"), actorId: undefined })).reason === "not_approved");
+const own = await db.enqueueLaunchJob(job(pending.id, "personal"));
+check("its creator can, from their own wallet", own.queued, own);
+check("once", (await db.enqueueLaunchJob(job(pending.id, "personal"))).reason === "active");
+check("and can take it back", (await db.cancelQueuedLaunch(pending.id)) === "cancelled");
+const unapproved = await db.createProposal(idea(), 7, "seven", "-100");
+check("an idea that launches without an approval is marked launched", (await db.markLaunched(unapproved.id, "sig"))?.status === "launched");
+check("...so it can't be launched twice", (await db.enqueueLaunchJob(job(unapproved.id, "personal"))).reason === "not_approved");
+await db.rejectProposal(pending.id, "no");
+check("but not after an admin rejected it", (await db.enqueueLaunchJob(job(pending.id, "personal"))).reason === "not_approved");
 
 const id = await approvedIdea();
 const together = await Promise.all([db.enqueueLaunchJob(job(id)), db.enqueueLaunchJob(job(id, "personal")), db.enqueueLaunchJob(job(id, "api"))]);

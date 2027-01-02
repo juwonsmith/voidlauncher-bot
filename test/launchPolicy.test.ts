@@ -21,6 +21,7 @@ import {
   launchRefusal,
   launchStateRefusal,
   launchpadSupportsMode,
+  skipsApproval,
   type Actor
 } from "../src/launchPolicy.js";
 
@@ -210,9 +211,20 @@ describe("launchpadSupportsMode: which wallet can sign which launchpad", () => {
 });
 
 describe("launchStateRefusal: whether an idea can be launched at all", () => {
-  const ready = { id: 7, status: "approved" as const, launchpad: "pumpfun" as const };
+  const ready = { id: 7, status: "approved" as const, launchpad: "pumpfun" as const, createdBy: CREATOR };
   it("allows an approved idea", () => assert.equal(launchStateRefusal("group", ready), undefined));
   it("refuses a pending idea", () => assert.match(launchStateRefusal("group", { ...ready, status: "pending" })!, /must be approved/));
+  it("lets only the creator launch a pending idea, and only from their own wallet", () => {
+    const waiting = { ...ready, status: "pending" as const };
+    assert.equal(launchStateRefusal("personal", waiting, CREATOR), undefined);
+    assert.match(launchStateRefusal("personal", waiting, CREATOR + 1)!, /must be approved/);
+    assert.match(launchStateRefusal("personal", waiting)!, /must be approved/, "an anonymous sender is nobody");
+    assert.match(launchStateRefusal("group", waiting, CREATOR)!, /must be approved/);
+    assert.match(launchStateRefusal("api", waiting, CREATOR)!, /must be approved/);
+    assert.equal(launchStateRefusal("personal", { ...waiting, launchpad: "bonk" }, CREATOR), PERSONAL_LAUNCHPAD_REFUSED);
+    assert.match(launchStateRefusal("personal", { ...waiting, status: "rejected" }, CREATOR)!, /rejected/, "a rejection still stops it");
+    assert.equal(skipsApproval("personal", undefined, { createdBy: CREATOR }), false);
+  });
   it("refuses a launched idea", () => assert.match(launchStateRefusal("group", { ...ready, status: "launched" })!, /already launched/));
   it("refuses a rejected idea", () => assert.match(launchStateRefusal("group", { ...ready, status: "rejected" })!, /rejected/));
   it("refuses Launch Me on Bonk and Bags", () => {

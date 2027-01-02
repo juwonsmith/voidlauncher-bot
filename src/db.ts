@@ -1,6 +1,7 @@
 import dns from "node:dns";
 import { Pool, type PoolClient, type QueryResultRow } from "pg";
 import { config } from "./config.js";
+import { skipsApproval } from "./launchPolicy.js";
 import type { CoinIdeaInput, Launchpad, Proposal } from "./types.js";
 
 if (!config.DATABASE_URL) {
@@ -943,9 +944,10 @@ export async function enqueueLaunchJob(input: LaunchJobInput, cardPostedAt?: Dat
   await databaseReady;
   return withTransaction(async (client): Promise<EnqueueResult> => {
     // Every launch of this idea waits here for the one before it, so two presses can't both find the queue empty.
-    const proposal = await client.query("SELECT status FROM proposals WHERE id = $1 FOR UPDATE", [input.proposalId]);
+    const proposal = await client.query("SELECT status, created_by FROM proposals WHERE id = $1 FOR UPDATE", [input.proposalId]);
     const status = proposal.rows[0]?.status as Proposal["status"] | undefined;
-    if (status !== "approved") return { queued: false, reason: "not_approved", status };
+    const ownLaunch = status === "pending" && skipsApproval(input.mode, input.actorId, { createdBy: Number(proposal.rows[0].created_by) });
+    if (status !== "approved" && !ownLaunch) return { queued: false, reason: "not_approved", status };
 
     const active = await activeLaunchJob(client, input.proposalId);
     if (active) return { queued: false, reason: "active", job: active };

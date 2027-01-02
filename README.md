@@ -2,14 +2,16 @@
 
 This is a starter Telegram bot for turning group coin ideas into moderated launch proposals for Solana launchpads such as Pump.fun / PumpPortal and Bonk-style pools.
 
-It is built for legitimate community launches: proposal capture, admin review, dry-run previews, and explicit approval before any launch action. Do not use it for market manipulation, fake volume, coordinated dumping, or deceptive promotions.
+It is built for legitimate community launches: proposal capture, admin review, dry-run previews, and an explicit confirmation before anything is spent. Do not use it for market manipulation, fake volume, coordinated dumping, or deceptive promotions.
 
 ## What It Does
 
+- `/launch <name> $TICKER`, sent as a picture's caption (or in reply to a picture), sets up a whole launch in one message. `/launch` on its own lists what else it takes.
 - `/idea` collects a proposed coin name, ticker, description, links, and target launchpad.
 - `/review` lets admins see their group's pending proposals. Configured admins see every group's in a DM.
 - `/approve <id>` marks a proposal as approved.
 - `/reject <id> <reason>` rejects a proposal.
+- Launches from the group wallet or the bot's wallet need an approval. A proposal's creator can launch it from their own wallet (`/launchme <id>`, or the button on its card) without one; an admin can still stop it by rejecting it.
 - `/launch <id>` launches an approved proposal from the bot's own signer wallet. Configured admins only.
 - Admins are either IDs listed in `.env` (configured admins, who can act anywhere) or Telegram admins of the group a proposal was submitted in (who can act on that group's proposals, in that group).
 - Dry-run mode is enabled by default so you can test safely in a group.

@@ -1,6 +1,7 @@
 import type { InlineKeyboardButton } from "telegraf/types";
 import { config } from "./config.js";
 import { NO_FEE_SHARES } from "./feeShares.js";
+import { launchpadSupportsMode } from "./launchPolicy.js";
 import { effectiveCashback, effectiveFeeShares } from "./launchSettings.js";
 import { ROBINHOOD_EXPLORER_URL } from "./launchpads/robinhoodChain.js";
 import { evmNativeSymbol, isEvmLaunchpad, type CoinIdeaInput, type LaunchResult, type Proposal } from "./types.js";
@@ -14,7 +15,10 @@ export function helpMessage(): string {
   return [
     "<b>VoidLauncher</b>",
     "",
-    "&#9673; <b>Drop a coin idea</b>",
+    "&#9889; <b>Launch in one message</b>",
+    "Send a picture with the caption <code>/launch Void Cat $VCAT</code>. Send <code>/launch</code> on its own for everything it can take.",
+    "",
+    "&#9673; <b>Or step by step</b>",
     "Use <code>/idea</code> for the guided wizard, then launch with buttons.",
     "",
     "<b>Fast start</b>",
@@ -35,7 +39,7 @@ export function helpMessage(): string {
     "Image: https://example.com/logo.png",
     "DevBuySol: 0.01</pre>",
     "",
-    "&#9989; Ideas go to admin review before launch.",
+    "&#9989; Launching from the group wallet needs an admin's approval. Launching your own idea from your own wallet doesn't.",
     "&#128188; Group wallet launches use the group launch wallet.",
     "&#127890; Bags launches use the group launch wallet.",
     "&#129001; Robinhood Chain launches use the Robinhood ETH wallet.",
@@ -118,7 +122,11 @@ export function proposalKeyboard(proposal: Proposal, options: { apiLaunch?: bool
   }
 
   if (proposal.status === "pending") {
-    rows.push([{ text: "Approve", callback_data: `approve:${proposal.id}` }]);
+    rows.push([
+      { text: "Approve", callback_data: `approve:${proposal.id}` },
+      // Its creator can launch it from their own wallet without waiting for an admin (see skipsApproval).
+      ...(launchpadSupportsMode("personal", proposal.launchpad) ? [{ text: "Launch Me", callback_data: `launch_me:${proposal.id}` }] : [])
+    ]);
   }
 
   if (proposal.status === "approved") {
@@ -158,7 +166,9 @@ export function commandHelpMessage(): string {
     "<b>Commands</b>",
     "",
     "<b>Everyone</b>",
+    "<code>/launch Name $TICKER</code> - launch in one message, as a picture's caption",
     "<code>/idea</code> - open the guided coin idea wizard",
+    "<code>/launchme &lt;id&gt;</code> - launch your own idea from your personal wallet, no approval needed",
     "<code>/customca</code> - custom CA prices and tips",
     "<code>/proposal &lt;id&gt;</code> - view an idea from this group, or your own in a DM",
     "<code>/help</code> - show instructions",
@@ -168,7 +178,6 @@ export function commandHelpMessage(): string {
     "<code>/approve &lt;id&gt;</code> - approve an idea from this group",
     "<code>/reject &lt;id&gt; reason</code> - reject an idea from this group",
     "<code>/launchgroup &lt;id&gt;</code> - launch with the group wallet",
-    "<code>/launchme &lt;id&gt;</code> - launch your own proposal with your personal wallet",
     "<code>/cashback &lt;id&gt; on|off</code> - set Pump.fun cashback (creator: until approval)",
     "<code>/setfees &lt;id&gt; none|creator|wallet:bps,...</code> - set Pump.fun fee sharing (creator: until approval)",
     "<code>/feesettings &lt;id&gt;</code> - show Pump.fun fee settings",
@@ -299,7 +308,7 @@ export function wizardPreviewKeyboard(): InlineKeyboardButton[][] {
   ];
 }
 
-function proposalLinks(proposal: Proposal): string[] {
+export function proposalLinks(proposal: Proposal): string[] {
   const links: string[] = [];
   if (proposal.website) links.push(`<a href="${escapeAttr(proposal.website)}">WEB</a>`);
   if (proposal.telegram) links.push(`<a href="${escapeAttr(proposal.telegram)}">TG</a>`);
@@ -363,7 +372,7 @@ export function copyButton(text: string, value: string): InlineKeyboardButton {
   return { text, copy_text: { text: value } } as unknown as InlineKeyboardButton;
 }
 
-function launchpadName(launchpad: Proposal["launchpad"]): string {
+export function launchpadName(launchpad: Proposal["launchpad"]): string {
   if (launchpad === "bonk") return "Bonk";
   if (launchpad === "bags") return "BagsApp";
   if (launchpad === "robinhood") return "Robinhood Chain";

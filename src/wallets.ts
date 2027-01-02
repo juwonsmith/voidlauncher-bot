@@ -160,6 +160,11 @@ export async function exportPumpPortalWallet(scope: WalletScope, scopeId: string
   };
 }
 
+/** Whether a group has made its Solana launch wallet yet: /groupwallet does, and nothing makes one on its own. */
+export async function hasGroupLaunchWallet(chatId: string): Promise<boolean> {
+  return (await getWallet(pumpPortalStorageScope("group"), chatId)) !== undefined;
+}
+
 export async function getPumpPortalApiKey(
   scope: WalletScope,
   scopeId: string
