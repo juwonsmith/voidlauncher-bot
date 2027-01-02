@@ -321,6 +321,46 @@ async function initializeDatabase(): Promise<void> {
     ALTER TABLE launch_jobs
       ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ,
       ADD COLUMN IF NOT EXISTS outcome_unknown BOOLEAN NOT NULL DEFAULT FALSE;
+
+    -- Group first buys: members buying a coin as it launches. See groupBuy.ts. One per idea, kept once it's over.
+    -- mint, launch_signature and last_valid_block_height are saved before anything is sent, so a bot that restarts can
+    -- find out what happened instead of launching again.
+    CREATE TABLE IF NOT EXISTS group_buys (
+      proposal_id BIGINT PRIMARY KEY REFERENCES proposals(id),
+      status TEXT NOT NULL,
+      opened_by BIGINT NOT NULL,
+      opened_at TIMESTAMPTZ NOT NULL,
+      closes_at TIMESTAMPTZ NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL,
+      board_chat_id TEXT,
+      board_message_id BIGINT,
+      job_id BIGINT,
+      mint TEXT,
+      launch_signature TEXT,
+      last_valid_block_height BIGINT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_group_buys_status ON group_buys(status);
+
+    -- Their order of joining is the order they buy in. No keys in here, only the address of the member's own wallet.
+    CREATE TABLE IF NOT EXISTS group_buy_members (
+      id BIGSERIAL PRIMARY KEY,
+      proposal_id BIGINT NOT NULL REFERENCES group_buys(proposal_id),
+      user_id BIGINT NOT NULL,
+      name TEXT NOT NULL,
+      wallet_address TEXT NOT NULL,
+      lamports BIGINT NOT NULL,
+      reserved_lamports BIGINT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      status TEXT NOT NULL,
+      tokens BIGINT,
+      signature TEXT,
+      error TEXT,
+      joined_at TIMESTAMPTZ NOT NULL,
+      UNIQUE (proposal_id, user_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_group_buy_members_user ON group_buy_members(user_id, status);
   `);
 }
 
@@ -933,6 +973,8 @@ export type EnqueueResult =
   | { queued: false; reason: "active"; job: LaunchJob }
   /** An earlier launch may have gone through since this spend card was posted, so the card didn't warn about it. */
   | { queued: false; reason: "outdated_card"; job: LaunchJob }
+  /** People have joined its group first buy, and it can't go ahead like this. */
+  | { queued: false; reason: "group_buy"; message: string }
   | { queued: false; reason: "not_approved"; status?: Proposal["status"] };
 
 /** Queues a launch. One idea has at most one launch queued or running: a second would create a second coin. */
@@ -947,6 +989,10 @@ export async function enqueueLaunchJob(input: LaunchJobInput, cardPostedAt?: Dat
 
     const active = await activeLaunchJob(client, input.proposalId);
     if (active) return { queued: false, reason: "active", job: active };
+
+    const groupBuy = await readGroupBuy(client, input.proposalId);
+    const problem = groupBuy && groupBuyLaunchProblem(groupBuy, input.mode);
+    if (problem) return { queued: false, reason: "group_buy", message: problem };
 
     if (cardPostedAt) {
       const unknown = await client.query(
@@ -1334,6 +1380,343 @@ export async function findLaunchedIdea(mint: string, chatId: string): Promise<Pr
     [mint, chatId]
   );
   return result.rows[0] ? mapProposal(result.rows[0]) : undefined;
+}
+
+export interface GroupBuyMember {
+  id: number;
+  userId: number;
+  /** How the card names them: "@ada", or their first name. */
+  name: string;
+  walletAddress: string;
+  lamports: bigint;
+  /** What their wallet has to hold for this buy, so it isn't promised twice. */
+  reservedLamports: bigint;
+  /** The coin as it was when they confirmed. See coinFingerprint. */
+  fingerprint: string;
+  /**
+   * joined: in line. sent: their buy went out with the launch and isn't settled yet. bought, failed, unknown: how it
+   * ended. dropped: left out of the launch, with the reason in `error`. left: they took themselves out. cancelled: the
+   * coin changed, or the group buy was turned off.
+   */
+  status: "joined" | "sent" | "bought" | "failed" | "unknown" | "dropped" | "left" | "cancelled";
+  tokens?: bigint;
+  signature?: string;
+  error?: string;
+}
+
+export interface GroupBuy {
+  proposalId: number;
+  /** open: people can join or have joined. sent: the launch went out and isn't settled. done: it launched. off: turned off. */
+  status: "open" | "sent" | "done" | "off";
+  openedBy: number;
+  closesAt: Date;
+  expiresAt: Date;
+  boardChatId?: string;
+  boardMessageId?: number;
+  jobId?: number;
+  mint?: string;
+  launchSignature?: string;
+  lastValidBlockHeight?: number;
+  /** In the order they buy. Includes people who left or were dropped. */
+  members: GroupBuyMember[];
+}
+
+export const GROUP_BUY_LOCKED = "The launch is queued or running, so the group first buy can't change now.";
+export const GROUP_BUY_CHECKING = "The bot is still finding out whether this coin's last launch went through. Try again in a minute.";
+export const GROUP_BUY_NO_API = "A group first buy can't launch from the bot's own wallet. Use the group's wallet or your own.";
+export const GROUP_BUY_EXPIRED = "People joined the group first buy too long ago. Turn it off and on again so they can confirm, or launch without it.";
+export const GROUP_BUYS_OFF = "Group first buys are switched off on this bot right now. You can launch without the group.";
+
+export function joinedMembers(groupBuy: Pick<GroupBuy, "members"> | undefined): GroupBuyMember[] {
+  return groupBuy?.members.filter((member) => member.status === "joined") ?? [];
+}
+
+/**
+ * Why an idea can't launch in this mode because of its group first buy, or undefined if it can. Without anyone in it,
+ * the launch is an ordinary one. With people in it, the bot never launches without them on its own: someone has to
+ * turn the group buy off first.
+ */
+export function groupBuyLaunchProblem(groupBuy: GroupBuy, mode: LaunchJob["mode"]): string | undefined {
+  if (groupBuy.status === "sent") return GROUP_BUY_CHECKING;
+  if (groupBuy.status !== "open" || joinedMembers(groupBuy).length === 0) return undefined;
+  if (!config.GROUP_FIRST_BUY_ENABLED) return GROUP_BUYS_OFF;
+  if (mode === "api") return GROUP_BUY_NO_API;
+  if (groupBuy.expiresAt.getTime() <= Date.now()) return GROUP_BUY_EXPIRED;
+  return undefined;
+}
+
+async function readGroupBuy(client: Pick<PoolClient, "query">, proposalId: number): Promise<GroupBuy | undefined> {
+  const row = (await client.query("SELECT * FROM group_buys WHERE proposal_id = $1", [proposalId])).rows[0];
+  if (!row) return undefined;
+  const members = await client.query("SELECT * FROM group_buy_members WHERE proposal_id = $1 ORDER BY id", [proposalId]);
+  return {
+    proposalId: Number(row.proposal_id),
+    status: row.status as GroupBuy["status"],
+    openedBy: Number(row.opened_by),
+    closesAt: new Date(row.closes_at),
+    expiresAt: new Date(row.expires_at),
+    boardChatId: row.board_chat_id ? String(row.board_chat_id) : undefined,
+    boardMessageId: row.board_message_id ? Number(row.board_message_id) : undefined,
+    jobId: row.job_id ? Number(row.job_id) : undefined,
+    mint: row.mint ? String(row.mint) : undefined,
+    launchSignature: row.launch_signature ? String(row.launch_signature) : undefined,
+    lastValidBlockHeight: row.last_valid_block_height ? Number(row.last_valid_block_height) : undefined,
+    members: members.rows.map((member) => ({
+      id: Number(member.id),
+      userId: Number(member.user_id),
+      name: String(member.name),
+      walletAddress: String(member.wallet_address),
+      lamports: BigInt(member.lamports),
+      reservedLamports: BigInt(member.reserved_lamports),
+      fingerprint: String(member.fingerprint),
+      status: member.status as GroupBuyMember["status"],
+      tokens: member.tokens === null ? undefined : BigInt(member.tokens),
+      signature: member.signature ? String(member.signature) : undefined,
+      error: member.error ? String(member.error) : undefined
+    }))
+  };
+}
+
+export async function getGroupBuy(proposalId: number): Promise<GroupBuy | undefined> {
+  await databaseReady;
+  return readGroupBuy(pool, proposalId);
+}
+
+/**
+ * Changes a group first buy while nothing else can: it holds the same lock enqueueLaunchJob takes, so nobody joins,
+ * leaves or changes it once the launch is queued. `change` returns why it refuses, or undefined when it's done.
+ */
+async function changeGroupBuy(
+  proposalId: number,
+  change: (client: PoolClient, groupBuy: GroupBuy | undefined) => Promise<string | undefined>,
+  lockUser?: number
+): Promise<{ groupBuy?: GroupBuy; refusal?: string }> {
+  await databaseReady;
+  return withTransaction(async (client) => {
+    // Someone joining two coins at once: the second one waits, and then counts what the first one promised.
+    if (lockUser !== undefined) await client.query("SELECT pg_advisory_xact_lock($1::bigint)", [lockUser]);
+    const idea = await client.query("SELECT status FROM proposals WHERE id = $1 FOR UPDATE", [proposalId]);
+    const status = String(idea.rows[0]?.status ?? "gone");
+    if (status !== "pending" && status !== "approved") return { refusal: `This idea is ${status}.` };
+    if (await activeLaunchJob(client, proposalId)) return { refusal: GROUP_BUY_LOCKED };
+    const groupBuy = await readGroupBuy(client, proposalId);
+    if (groupBuy?.status === "sent") return { refusal: GROUP_BUY_CHECKING };
+    const refusal = await change(client, groupBuy);
+    return refusal === undefined ? { groupBuy: await readGroupBuy(client, proposalId) } : { refusal };
+  });
+}
+
+/** Turns on an idea's group first buy. One that's already on stays as it is. */
+export async function openGroupBuy(
+  proposalId: number,
+  openedBy: number,
+  minutes: { open: number; valid: number }
+): Promise<{ groupBuy?: GroupBuy; refusal?: string }> {
+  return changeGroupBuy(proposalId, async (client, existing) => {
+    if (existing?.status === "open") return undefined;
+    await client.query(
+      `INSERT INTO group_buys (proposal_id, status, opened_by, opened_at, closes_at, expires_at)
+       VALUES ($1, 'open', $2, NOW(), NOW() + $3 * INTERVAL '1 minute', NOW() + $4 * INTERVAL '1 minute')
+       ON CONFLICT (proposal_id) DO UPDATE SET status = 'open', opened_by = EXCLUDED.opened_by, opened_at = EXCLUDED.opened_at,
+         closes_at = EXCLUDED.closes_at, expires_at = EXCLUDED.expires_at`,
+      [proposalId, openedBy, minutes.open, minutes.open + minutes.valid]
+    );
+    return undefined;
+  });
+}
+
+/** Turns it off and takes everyone out of it. */
+export async function turnOffGroupBuy(proposalId: number): Promise<{ groupBuy?: GroupBuy; refusal?: string }> {
+  return changeGroupBuy(proposalId, async (client, existing) => {
+    if (existing?.status !== "open") return undefined;
+    await client.query("UPDATE group_buys SET status = 'off' WHERE proposal_id = $1", [proposalId]);
+    await client.query("UPDATE group_buy_members SET status = 'cancelled' WHERE proposal_id = $1 AND status = 'joined'", [proposalId]);
+    return undefined;
+  });
+}
+
+/**
+ * Puts someone at the end of the line. `check` gets the amounts ahead of them and what they've promised to other coins,
+ * both read under the lock, and returns why they can't join.
+ */
+export async function joinGroupBuy(
+  proposalId: number,
+  member: Pick<GroupBuyMember, "userId" | "name" | "walletAddress" | "lamports" | "reservedLamports" | "fingerprint">,
+  check: (ahead: bigint[], promisedElsewhere: bigint) => string | undefined
+): Promise<{ groupBuy?: GroupBuy; refusal?: string }> {
+  return changeGroupBuy(
+    proposalId,
+    async (client, existing) => {
+      if (existing?.status !== "open") return "The group first buy is off for this coin.";
+      if (existing.closesAt.getTime() <= Date.now()) return "Joining has closed.";
+      const ahead = joinedMembers(existing);
+      if (ahead.some((other) => other.userId === member.userId)) return "You're already in. Leave first to change your amount.";
+      const promised = await client.query(
+        `SELECT COALESCE(SUM(m.reserved_lamports), 0)::bigint AS total
+         FROM group_buy_members m
+         JOIN group_buys g ON g.proposal_id = m.proposal_id
+         JOIN proposals p ON p.id = m.proposal_id
+         WHERE m.user_id = $1 AND m.proposal_id <> $2 AND p.status IN ('pending', 'approved')
+           AND ((m.status = 'joined' AND g.status = 'open' AND g.expires_at > NOW()) OR (m.status = 'sent' AND g.status = 'sent'))`,
+        [member.userId, proposalId]
+      );
+      const refusal = check(ahead.map((other) => other.lamports), BigInt(promised.rows[0].total));
+      if (refusal) return refusal;
+      // A new row, so someone who left and comes back goes to the end of the line.
+      await client.query("DELETE FROM group_buy_members WHERE proposal_id = $1 AND user_id = $2", [proposalId, member.userId]);
+      await client.query(
+        `INSERT INTO group_buy_members (proposal_id, user_id, name, wallet_address, lamports, reserved_lamports, fingerprint, status, joined_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'joined', NOW())`,
+        [
+          proposalId,
+          member.userId,
+          member.name,
+          member.walletAddress,
+          String(member.lamports),
+          String(member.reservedLamports),
+          member.fingerprint
+        ]
+      );
+      return undefined;
+    },
+    member.userId
+  );
+}
+
+export async function leaveGroupBuy(proposalId: number, userId: number): Promise<{ groupBuy?: GroupBuy; refusal?: string }> {
+  return changeGroupBuy(proposalId, async (client) => {
+    const left = await client.query(
+      "UPDATE group_buy_members SET status = 'left' WHERE proposal_id = $1 AND user_id = $2 AND status = 'joined' RETURNING id",
+      [proposalId, userId]
+    );
+    return left.rows[0] ? undefined : "You haven't joined this one.";
+  });
+}
+
+/** After the coin's settings changed: takes out everyone who agreed to the old ones. Returns them. */
+export async function cancelOutdatedJoins(proposalId: number, fingerprint: string): Promise<GroupBuyMember[]> {
+  const before = joinedMembers(await getGroupBuy(proposalId)).filter((member) => member.fingerprint !== fingerprint);
+  if (before.length === 0) return [];
+  const { refusal } = await changeGroupBuy(proposalId, async (client) => {
+    await client.query(
+      `UPDATE group_buy_members SET status = 'cancelled', error = 'The coin changed.'
+       WHERE proposal_id = $1 AND status = 'joined' AND fingerprint <> $2`,
+      [proposalId, fingerprint]
+    );
+    return undefined;
+  });
+  return refusal === undefined ? before : [];
+}
+
+export async function setGroupBuyBoard(proposalId: number, chatId: string, messageId: number): Promise<void> {
+  await databaseReady;
+  await pool.query("UPDATE group_buys SET board_chat_id = $2, board_message_id = $3 WHERE proposal_id = $1", [proposalId, chatId, messageId]);
+}
+
+/** Leaves someone out of the launch that's being prepared. Nothing of theirs has been sent. */
+export async function dropGroupBuyMember(memberId: number, reason: string): Promise<void> {
+  await databaseReady;
+  await pool.query("UPDATE group_buy_members SET status = 'dropped', error = $2 WHERE id = $1 AND status = 'joined'", [memberId, reason]);
+}
+
+/** Saves what is about to be sent. If this fails nothing may be sent: a restart couldn't tell what happened. */
+export async function markGroupBuySent(
+  proposalId: number,
+  sent: { mint: string; launchSignature: string; lastValidBlockHeight: number; members: { id: number; tokens: bigint; signature: string }[] }
+): Promise<void> {
+  await databaseReady;
+  await withTransaction(async (client) => {
+    const marked = await client.query(
+      `UPDATE group_buys SET status = 'sent', mint = $2, launch_signature = $3, last_valid_block_height = $4,
+         job_id = (SELECT id FROM launch_jobs WHERE proposal_id = $1 AND status = 'running' ORDER BY id DESC LIMIT 1)
+       WHERE proposal_id = $1 AND status = 'open' RETURNING proposal_id`,
+      [proposalId, sent.mint, sent.launchSignature, sent.lastValidBlockHeight]
+    );
+    if (!marked.rows[0]) throw new Error("The group first buy isn't open any more.");
+    for (const member of sent.members) {
+      const updated = await client.query(
+        "UPDATE group_buy_members SET status = 'sent', tokens = $2, signature = $3 WHERE id = $1 AND status = 'joined' RETURNING id",
+        [member.id, String(member.tokens), member.signature]
+      );
+      if (!updated.rows[0]) throw new Error("Someone in the group first buy isn't in line any more.");
+    }
+  });
+}
+
+/** What was sent can never land any more: everyone is back in line, as if it hadn't been sent. */
+export async function reopenUnlandedGroupBuy(proposalId: number, launchSignature: string): Promise<void> {
+  await databaseReady;
+  await withTransaction(async (client) => {
+    const reopened = await client.query(
+      `UPDATE group_buys SET status = 'open', mint = NULL, launch_signature = NULL, last_valid_block_height = NULL
+       WHERE proposal_id = $1 AND status = 'sent' AND launch_signature = $2 RETURNING proposal_id`,
+      [proposalId, launchSignature]
+    );
+    if (!reopened.rows[0]) return;
+    await client.query(
+      "UPDATE group_buy_members SET status = 'joined', tokens = NULL, signature = NULL WHERE proposal_id = $1 AND status = 'sent'",
+      [proposalId]
+    );
+  });
+}
+
+/** The coin launched: how each member's buy ended. */
+export async function finishGroupBuy(
+  proposalId: number,
+  results: { id: number; status: "bought" | "failed" | "unknown"; error?: string }[]
+): Promise<void> {
+  await databaseReady;
+  await withTransaction(async (client) => {
+    await client.query("UPDATE group_buys SET status = 'done' WHERE proposal_id = $1", [proposalId]);
+    for (const result of results) {
+      await client.query("UPDATE group_buy_members SET status = $2, error = $3 WHERE id = $1 AND status = 'sent'", [
+        result.id,
+        result.status,
+        result.error ?? null
+      ]);
+    }
+  });
+}
+
+/** Launches that went out with a group first buy, and that nobody has settled: a restart, or a network that went quiet. */
+export async function listUnsettledGroupBuys(): Promise<GroupBuy[]> {
+  await databaseReady;
+  const result = await pool.query(
+    `SELECT proposal_id FROM group_buys
+     WHERE status = 'sent'
+       AND NOT EXISTS (SELECT 1 FROM launch_jobs WHERE launch_jobs.proposal_id = group_buys.proposal_id AND launch_jobs.status IN ('queued', 'running'))`
+  );
+  const found: GroupBuy[] = [];
+  for (const row of result.rows) {
+    const groupBuy = await readGroupBuy(pool, Number(row.proposal_id));
+    if (groupBuy) found.push(groupBuy);
+  }
+  return found;
+}
+
+/** Records a launch that turned out to have gone through after the bot had lost track of it. */
+export async function recordFoundLaunch(groupBuy: Pick<GroupBuy, "proposalId" | "jobId" | "mint" | "launchSignature">): Promise<void> {
+  await databaseReady;
+  const { proposalId, jobId, mint, launchSignature } = groupBuy;
+  await withTransaction(async (client) => {
+    await client.query("UPDATE proposals SET status = 'launched', launch_signature = $2 WHERE id = $1", [proposalId, launchSignature]);
+    await client.query(
+      `UPDATE launch_attempts SET status = 'success', signature = $2, mint = $3, error = NULL, completed_at = NOW()
+       WHERE id = (SELECT id FROM launch_attempts WHERE proposal_id = $1 ORDER BY id DESC LIMIT 1)`,
+      [proposalId, launchSignature, mint]
+    );
+    await client.query(
+      `UPDATE launch_jobs SET status = 'success', signature = $2, mint = $3, outcome_unknown = FALSE, completed_at = COALESCE(completed_at, NOW())
+       WHERE id = $1`,
+      [jobId, launchSignature, mint]
+    );
+  });
+}
+
+/** The same launch, once it's certain that it never went through: launching again is safe. */
+export async function recordLostLaunch(jobId: number): Promise<void> {
+  await databaseReady;
+  await pool.query("UPDATE launch_jobs SET outcome_unknown = FALSE, last_error = 'It never went through.' WHERE id = $1", [jobId]);
 }
 
 async function withTransaction<T>(run: (client: PoolClient) => Promise<T>): Promise<T> {

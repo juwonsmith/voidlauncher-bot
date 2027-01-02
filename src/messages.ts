@@ -1,6 +1,7 @@
 import type { InlineKeyboardButton } from "telegraf/types";
 import { config } from "./config.js";
 import { NO_FEE_SHARES } from "./feeShares.js";
+import { formatShare, shareOf, sum } from "./groupBuy.js";
 import { launchpadSupportsMode } from "./launchPolicy.js";
 import { cashbackNote, effectiveFeeShares } from "./launchSettings.js";
 import { ROBINHOOD_EXPLORER_URL } from "./launchpads/robinhoodChain.js";
@@ -40,6 +41,9 @@ export function helpMessage(): string {
     "DevBuySol: 0.01</pre>",
     "",
     "&#9989; Launching from the group wallet needs an admin's approval. Launching your own idea from your own wallet doesn't.",
+    ...(config.GROUP_FIRST_BUY_ENABLED
+      ? ["&#9678; Group first buy: turn it on under a Pump.fun coin, and members can buy as it launches, each from their own wallet."]
+      : []),
     "&#128188; Group wallet launches use the group launch wallet.",
     "&#127890; Bags launches use the group launch wallet.",
     "&#129001; Robinhood Chain launches use the Robinhood ETH wallet.",
@@ -103,8 +107,8 @@ export function proposalMessage(proposal: Proposal, heading = "New Coin Idea"): 
     .join("\n");
 }
 
-/** `apiLaunch`: show the button that spends the bot's own wallet. Only for configured admins. */
-export function proposalKeyboard(proposal: Proposal, options: { apiLaunch?: boolean } = {}): InlineKeyboardButton[][] {
+/** `apiLaunch`: show the button that spends the bot's own wallet. Only for configured admins. `groupBuy`: it can have one. */
+export function proposalKeyboard(proposal: Proposal, options: { apiLaunch?: boolean; groupBuy?: { on: boolean } } = {}): InlineKeyboardButton[][] {
   const rows: InlineKeyboardButton[][] = [];
   const linkButtons: InlineKeyboardButton[] = [];
 
@@ -147,6 +151,7 @@ export function proposalKeyboard(proposal: Proposal, options: { apiLaunch?: bool
 
   if (proposal.launchpad === "pumpfun" && proposal.status !== "launched" && proposal.status !== "rejected") {
     rows.push([{ text: "Fees", callback_data: `fees_menu:${proposal.id}` }]);
+    if (options.groupBuy) rows.push([groupBuyButton(proposal.id, options.groupBuy.on)]);
   }
 
   if (proposal.status === "pending" || proposal.status === "approved") {
@@ -154,6 +159,10 @@ export function proposalKeyboard(proposal: Proposal, options: { apiLaunch?: bool
   }
 
   return rows;
+}
+
+export function groupBuyButton(proposalId: number, on: boolean): InlineKeyboardButton {
+  return { text: `◎ Group First Buy: ${on ? "On" : "Off"}`, callback_data: `gb_open:${proposalId}` };
 }
 
 export function commandHelpMessage(): string {
@@ -245,10 +254,27 @@ export function launchMessage(result: LaunchResult, proposalId?: number): string
     result.explorerUrl
       ? `&#128269; ${explorerName(result.launchpad)}: <a href="${escapeAttr(result.explorerUrl)}">${explorerName(result.launchpad)}</a>`
       : undefined,
-    links.length > 0 ? `&#128279; Links: ${links.join(" | ")}` : undefined
+    links.length > 0 ? `&#128279; Links: ${links.join(" | ")}` : undefined,
+    ...(result.groupBuy ? ["", ...groupBuyResultLines(result.groupBuy)] : [])
   ]
-    .filter(Boolean)
+    .filter((line) => line !== undefined)
     .join("\n");
+}
+
+/** How a group first buy ended, for everyone to see: how many bought, how much of the coin they hold, and who didn't. */
+export function groupBuyResultLines({ members, supply, dropped }: NonNullable<LaunchResult["groupBuy"]>): string[] {
+  const named = (outcome: string) => members.filter((member) => member.outcome === outcome).map((member) => escapeHtml(member.name));
+  const bought = members.filter((member) => member.outcome === "bought");
+  const [failed, unknown] = [named("failed"), named("unknown")];
+  const share = formatShare(shareOf(sum(bought.map((member) => member.tokens)), { supply }));
+  return [
+    bought.length === 0
+      ? "◎ Group first buy: nobody's buy is confirmed."
+      : `◎ Group first buy: <b>${bought.length} member${bought.length === 1 ? "" : "s"}, ${share} of supply</b>, each in their own wallet.`,
+    ...(failed.length > 0 ? [`&#9888; Didn't go through: ${failed.join(", ")}. They keep their SOL, and the bot won't buy for them later.`] : []),
+    ...(unknown.length > 0 ? [`&#9888; Couldn't confirm: ${unknown.join(", ")}. Look your wallet up on Solscan before buying again.`] : []),
+    ...dropped.map(({ name, reason }) => `Left out: ${escapeHtml(name)}. ${escapeHtml(reason)}`)
+  ];
 }
 
 export function launchKeyboard(result: LaunchResult): InlineKeyboardButton[][] | undefined {

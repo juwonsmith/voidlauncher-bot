@@ -4,7 +4,7 @@ import type { InlineKeyboardButton } from "telegraf/types";
 import { config } from "./config.js";
 import { launchpadSupportsMode } from "./launchPolicy.js";
 import { cashbackNote } from "./launchSettings.js";
-import { escapeHtml, feeShareLabel, launchKeyboard, launchpadName, proposalLinks } from "./messages.js";
+import { escapeHtml, feeShareLabel, groupBuyButton, launchKeyboard, launchpadName, proposalLinks } from "./messages.js";
 import { evmNativeSymbol, isEvmLaunchpad, type LaunchResult, type Proposal } from "./types.js";
 
 export type CardStage = "ready" | "queued" | "launching" | "retrying" | "live" | "tested" | "stopped" | "unconfirmed" | "rejected" | "discarded";
@@ -14,6 +14,12 @@ export interface CardPlace {
   inGroup: boolean;
   /** Made by a person rather than an anonymous admin or a channel, so there is a personal wallet to pay from. */
   hasCreator: boolean;
+}
+
+/** The coin's group first buy. Left out where it can't have one. */
+export interface CardGroupBuy {
+  on: boolean;
+  joined: number;
 }
 
 const STAGES: Record<CardStage, { bar: string; title: string }> = {
@@ -29,7 +35,7 @@ const STAGES: Record<CardStage, { bar: string; title: string }> = {
   discarded: { bar: "▱▱▱▱", title: "DISCARDED" }
 };
 
-export function launchCardText(proposal: Proposal, stage: CardStage, place: CardPlace, result?: LaunchResult): string {
+export function launchCardText(proposal: Proposal, stage: CardStage, place: CardPlace, result?: LaunchResult, groupBuy?: CardGroupBuy): string {
   const links = proposalLinks(proposal);
   const { bar, title } = STAGES[stage];
   const note = stageNote(proposal, stage, place);
@@ -37,7 +43,7 @@ export function launchCardText(proposal: Proposal, stage: CardStage, place: Card
     `<b>◉ ${escapeHtml(proposal.name)}</b>  <code>$${escapeHtml(proposal.symbol)}</code>`,
     `<i>${escapeHtml(proposal.description)}</i>`,
     "",
-    `<pre>${specs(proposal)
+    `<pre>${[...specs(proposal), ...(groupBuy?.on && stage !== "live" ? [["GROUP BUY", `${groupBuy.joined} joined`]] : [])]
       .map(([label, value]) => `${label.padEnd(11)}${escapeHtml(value)}`)
       .join("\n")}</pre>`,
     links.length > 0 ? links.join("  ·  ") : undefined,
@@ -89,7 +95,13 @@ function stageNote(proposal: Proposal, stage: CardStage, place: CardPlace): stri
   return undefined;
 }
 
-export function launchCardKeyboard(proposal: Proposal, stage: CardStage, place: CardPlace, result?: LaunchResult): InlineKeyboardButton[][] {
+export function launchCardKeyboard(
+  proposal: Proposal,
+  stage: CardStage,
+  place: CardPlace,
+  result?: LaunchResult,
+  groupBuy?: CardGroupBuy
+): InlineKeyboardButton[][] {
   if (stage === "live") return (result && launchKeyboard(result)) ?? [];
   if (stage !== "ready" && stage !== "stopped" && stage !== "tested") return [];
   const rows: InlineKeyboardButton[][] = [];
@@ -104,6 +116,7 @@ export function launchCardKeyboard(proposal: Proposal, stage: CardStage, place: 
     ]);
   }
   if (proposal.launchpad === "pumpfun") {
+    if (groupBuy) rows.push([groupBuyButton(proposal.id, groupBuy.on)]);
     rows.push([{ text: "Fees", callback_data: `fees_menu:${proposal.id}` }]);
   }
   rows.push([{ text: "Discard", callback_data: `launch_discard:${proposal.id}` }]);

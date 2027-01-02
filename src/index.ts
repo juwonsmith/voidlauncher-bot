@@ -101,6 +101,22 @@ import { isLaunchCaption, launchCommandKind, parseOneShot } from "./oneShot.js";
 import { launchCardKeyboard, launchCardText, oneShotUsage, type CardPlace, type CardStage } from "./launchCard.js";
 import { parseDecimalAmount } from "./amounts.js";
 import { dexPaymentsInFlight, registerDexPaid } from "./dexPaid.js";
+import { launcherExtraSol } from "./groupBuy.js";
+import {
+  groupBuyBadge,
+  groupBuyBlock,
+  groupBuyLaunchFailed,
+  groupBuyRetryKeyboard,
+  groupBuyRunFor,
+  groupBuySettingsChanged,
+  groupBuySize,
+  groupBuySpendLines,
+  recordGroupBuyResult,
+  refreshGroupBuy,
+  registerGroupBuy,
+  settleGroupBuys,
+  settleGroupBuysSoon
+} from "./groupBuyBot.js";
 import { normalizeFeeShareSetting } from "./feeShares.js";
 import { LaunchChecks } from "./launchChecks.js";
 import { CASHBACK_ENDED, cashbackNote } from "./launchSettings.js";
@@ -1165,6 +1181,20 @@ bot.command("launchcheck", async (ctx) => {
 // wizard, so the wizard gets first look at text and photo replies.
 registerDexPaid(bot, { isBotAdmin, inBackground, safeAnswerCallback, audit, formatError });
 
+// The buttons of a group first buy. Always registered, so one that's pressed after the feature was switched off gets an answer.
+registerGroupBuy(bot, {
+  actorFrom,
+  inBackground,
+  safeAnswerCallback,
+  pressedButtonIsOnMessage,
+  audit,
+  confirmFromButton,
+  launchRefusalFor: async (ctx, mode, proposal) =>
+    launchRefusal(mode, await actorFrom(ctx), proposal, isGroupChat(ctx)) ?? spendCardRefusal(mode, proposal, ctx.from?.id),
+  updateLaunchCard: async (id, launched) =>
+    launched ? updateLaunchCard(id, "live", { result: launched }) : (await getActiveLaunchJob(id)) ? false : updateLaunchCard(id, "ready")
+});
+
 bot.command("status", async (ctx) => {
   // Lists launches and their errors across every group.
   if (!requireAdmin(ctx.from.id)) return ctx.reply(CONFIGURED_ADMIN_ONLY);
@@ -1445,6 +1475,8 @@ bot.action(/^confirm_launch:(api|group|personal):(\d+)$/, async (ctx) => {
       await safeAnswerCallback(ctx, `A launch for #${id} is already ${queued.job.status} (job #${queued.job.id}).`);
     } else if (queued.reason === "outdated_card") {
       await safeAnswerCallback(ctx, `An earlier launch of #${id} may have gone through. Check it, then ask for a new spend card.`);
+    } else if (queued.reason === "group_buy") {
+      await safeAnswerCallback(ctx, queued.message);
     } else {
       await safeAnswerCallback(ctx, `Proposal #${id} is ${queued.status ?? "gone"}.`);
     }
@@ -1557,6 +1589,7 @@ bot.action(/^launch_discard:(\d+)$/, async (ctx) => {
   if (proposal?.status !== "rejected") return safeAnswerCallback(ctx, `Proposal #${id} is ${proposal?.status ?? "gone"}.`);
   await cancelCustomCaIfRejected(proposal);
   audit(ctx, "proposal_discarded", id);
+  await refreshGroupBuy(id);
   await safeAnswerCallback(ctx, "Discarded.");
   if (await updateLaunchCard(id, "discarded")) return;
   await ctx.editMessageReplyMarkup(undefined).catch(() => undefined);
@@ -1792,7 +1825,12 @@ bot.action(/^wizard:(.+)$/, async (ctx) => {
       await ctx.answerCbQuery("Submitted.");
       await ctx.editMessageText(proposalMessage(proposal, "Proposal Submitted"), {
         ...telegramReplyOptions,
-        reply_markup: { inline_keyboard: proposalKeyboard(proposal, { apiLaunch: requireAdmin(ctx.from.id) }) }
+        reply_markup: {
+          inline_keyboard: proposalKeyboard(proposal, {
+            apiLaunch: requireAdmin(ctx.from.id),
+            groupBuy: await groupBuyBadge(proposal, isGroupChat(ctx))
+          })
+        }
       });
       if (ctx.chat?.type === "private" && !requireAdmin(ctx.from.id)) await ctx.reply(DM_IDEA_NOTE);
       if (customCa) {
@@ -1882,8 +1920,9 @@ async function createOneShot(ctx: Context, idea: CoinIdeaInput, from: NonNullabl
 }
 
 async function postLaunchCard(ctx: Context, proposal: Proposal, place: CardPlace): Promise<void> {
-  const text = launchCardText(proposal, "ready", place);
-  const reply_markup = { inline_keyboard: launchCardKeyboard(proposal, "ready", place) };
+  const groupBuy = await groupBuyBadge(proposal, place.inGroup);
+  const text = launchCardText(proposal, "ready", place, undefined, groupBuy);
+  const reply_markup = { inline_keyboard: launchCardKeyboard(proposal, "ready", place, undefined, groupBuy) };
   const picture = proposal.image!.startsWith("telegram:") ? proposal.image!.slice("telegram:".length) : proposal.image!;
   // A picture sent as a file can't be sent on as a photo, and Telegram can't fetch every link. The card works without.
   const withPhoto = await ctx.replyWithPhoto(picture, { caption: text, parse_mode: "HTML", reply_markup }).catch((error) => {
@@ -1905,8 +1944,10 @@ async function updateLaunchCard(proposalId: number, stage: CardStage, options: {
   try {
     const proposal = await getProposal(proposalId);
     if (!proposal) return false;
-    const text = launchCardText(proposal, stage, card, options.result);
-    const extra = { parse_mode: "HTML" as const, reply_markup: { inline_keyboard: launchCardKeyboard(proposal, stage, card, options.result) } };
+    const groupBuy = await groupBuyBadge(proposal, card.inGroup);
+    const text = launchCardText(proposal, stage, card, options.result, groupBuy);
+    const reply_markup = { inline_keyboard: launchCardKeyboard(proposal, stage, card, options.result, groupBuy) };
+    const extra = { parse_mode: "HTML" as const, reply_markup };
     if (card.hasPhoto) await bot.telegram.editMessageCaption(card.chatId, card.messageId, undefined, text, extra);
     else await bot.telegram.editMessageText(card.chatId, card.messageId, undefined, text, { ...telegramReplyOptions, ...extra });
   } catch (error) {
@@ -1940,7 +1981,8 @@ function pictureFor(ctx: Context): { fileId: string; problem?: string } | undefi
 }
 
 async function replyProposalCard(ctx: Context, proposal: Proposal, title: string): Promise<void> {
-  const keyboard = proposalKeyboard(proposal, { apiLaunch: requireAdmin(ctx.from?.id) });
+  const groupBuy = await groupBuyBadge(proposal, isGroupChat(ctx) && proposal.chatId === String(ctx.chat?.id));
+  const keyboard = proposalKeyboard(proposal, { apiLaunch: requireAdmin(ctx.from?.id), groupBuy });
   try {
     await ctx.reply(proposalMessage(proposal, title), { ...telegramReplyOptions, reply_markup: { inline_keyboard: keyboard } });
   } catch (error) {
@@ -1977,6 +2019,8 @@ async function reportInterruptedLaunchJobs(): Promise<void> {
         telegramReplyOptions
       )
       .catch((error) => logError("launch_job_interrupted_notice_failed", error, { jobId: job.id }));
+    // A launch with a group first buy saved what it sent, so the bot can find out for itself.
+    settleGroupBuysSoon(1_000);
   }
 }
 
@@ -1989,6 +2033,7 @@ function ideaSettingsLines(proposal: Proposal): string[] {
 /** An edit made from somewhere else, such as the creator's DM, still shows up where the admins are looking. */
 async function announceSettingsChange(ctx: Context, proposal: Proposal): Promise<void> {
   await updateLaunchCard(proposal.id, "ready");
+  await groupBuySettingsChanged(proposal);
   if (!proposal.chatId || proposal.chatId === String(ctx.chat?.id)) return;
   await bot.telegram
     .sendMessage(proposal.chatId, [`<b>Settings changed on #${proposal.id}</b> (${escapeHtml(proposal.name)})`, ...ideaSettingsLines(proposal)].join("\n"), telegramReplyOptions)
@@ -2076,6 +2121,8 @@ async function sendLaunchConfirmation(ctx: Context, mode: LaunchMode, id: number
   if (mode === "group" && !isEvmLaunchpad(proposal.launchpad) && !(await hasGroupLaunchWallet(String(ctx.chat!.id)))) {
     return void (await ctx.reply("This group has no launch wallet yet. Make one with /groupwallet, add SOL to it, then launch again."));
   }
+  const block = await groupBuyBlock(id, mode);
+  if (block) return void (await ctx.reply(block.text, { reply_markup: { inline_keyboard: block.keyboard } }));
   // Nobody has checked this idea's picture yet: an approval would have.
   if (proposal.status === "pending" && !launchCards.has(id)) await assertApprovalImageValid(proposal);
   const warning = await earlierLaunchWarning(id);
@@ -2162,7 +2209,8 @@ async function sendLaunchConfirmation(ctx: Context, mode: LaunchMode, id: number
   const priorityFeeSol = priorityFeeForLaunchpad(proposal.launchpad);
   const platformFeeSol = config.PLATFORM_FEE_SOL > 0 ? config.PLATFORM_FEE_SOL : 0;
   const customFeeSol = customCaFeeSol(proposal);
-  const minimumTotal = devBuySol + priorityFeeSol + platformFeeSol + customFeeSol + config.LOCAL_LAUNCH_MIN_SOL_BUFFER;
+  const groupBuyExtra = launcherExtraSol(await groupBuySize(id), config.JITO_TIP_SOL);
+  const minimumTotal = devBuySol + priorityFeeSol + platformFeeSol + customFeeSol + groupBuyExtra + config.LOCAL_LAUNCH_MIN_SOL_BUFFER;
   const customCa = customCaRequest(proposal);
   const customCaOrder = customCa ? await getCustomCaOrder(proposal.id) : undefined;
 
@@ -2185,6 +2233,7 @@ async function sendLaunchConfirmation(ctx: Context, mode: LaunchMode, id: number
       customCa ? `Custom CA fee: <b>${customFeeSol} SOL</b>` : undefined,
       `Required wallet minimum: <b>${minimumTotal.toFixed(6)} SOL</b>`,
       ...(await payer(minimumTotal)),
+      ...(await groupBuySpendLines(proposal)),
       "",
       "Only continue if the metadata, image, wallet, and spend are correct."
     ]
@@ -2271,7 +2320,7 @@ async function executeLaunchJob(job: LaunchJob): Promise<void> {
     });
 
     const result = await recordingFailure(
-      () => runQueuedLaunch(proposal, job.mode, job.chatId, job.actorId),
+      () => runQueuedLaunch(proposal, job.mode, job.chatId, job.actorId, job.attempts > 1),
       (error) => finishLaunchAttempt(attemptId, { status: "failed", error: errorTextOf(error) }),
       (error) => logError("launch_attempt_not_recorded", error, { jobId: job.id, attemptId })
     );
@@ -2279,7 +2328,9 @@ async function executeLaunchJob(job: LaunchJob): Promise<void> {
     // The coin is launched and the wallet has paid. Nothing from here on may send the job back to the queue: a retry
     // would launch a second coin and spend again. So these steps are tried on their own, and a failure is logged.
     launched = true;
-    await recordLaunch(job, proposal, result, attemptId, payerAddress);
+    const recorded = await recordLaunch(job, proposal, result, attemptId, payerAddress);
+    // If it couldn't be recorded, the group buy stays "sent": settling it later records the launch as well.
+    if (recorded && !result.dryRun) await recordGroupBuyResult(job.proposalId, result);
     await updateLaunchCard(job.proposalId, result.dryRun ? "tested" : "live", { result });
     if (progressMessage) await bot.telegram.deleteMessage(job.chatId, progressMessage.message_id).catch(() => undefined);
     await bot.telegram
@@ -2305,6 +2356,8 @@ async function executeLaunchJob(job: LaunchJob): Promise<void> {
       return false;
     });
     logError("launch_job_failed", error, { jobId: job.id, proposalId: job.proposalId, mode: job.mode, retryable, willRetry });
+    await groupBuyLaunchFailed(job.proposalId);
+    const buttons = willRetry || error instanceof LaunchSentError ? undefined : await groupBuyRetryKeyboard(job.proposalId, job.mode);
     await updateLaunchCard(job.proposalId, error instanceof LaunchSentError ? "unconfirmed" : willRetry ? "retrying" : "stopped");
     await bot.telegram
       .sendMessage(
@@ -2316,7 +2369,7 @@ async function executeLaunchJob(job: LaunchJob): Promise<void> {
                 ? `Launch job #${job.id} failed and will be tried again shortly:\n${message}`
                 : `Launch job #${job.id} failed and will not retry automatically:\n${message}`
             ),
-        telegramReplyOptions
+        { ...telegramReplyOptions, ...(buttons ? { reply_markup: { inline_keyboard: buttons } } : {}) }
       )
       .catch((sendError) => logError("launch_failure_message_failed", sendError, { jobId: job.id }));
   } finally {
@@ -2329,6 +2382,7 @@ async function executeLaunchJob(job: LaunchJob): Promise<void> {
  * Records a launch that went through. The database can be briefly unreachable when the bot is busy, so each write is
  * tried a few times. If the idea can't be marked launched, the job isn't completed either: it stays "running" until
  * failStaleLaunchJobs marks it interrupted, so the bot never queues it again and the next spend card warns about it.
+ * Returns whether the idea is marked launched.
  */
 async function recordLaunch(
   job: { id: number; proposalId: number; mode: LaunchMode; chatId: string; actorId?: number },
@@ -2336,7 +2390,7 @@ async function recordLaunch(
   result: LaunchResult,
   attemptId: number,
   payerAddress: string | undefined
-): Promise<void> {
+): Promise<boolean> {
   const steps: [string, () => Promise<unknown>][] = [
     ["attempt", () => finishLaunchAttempt(attemptId, { status: "success", signature: result.signature, mint: result.mint })],
     ["proposal", () => (result.dryRun ? Promise.resolve() : markLaunched(proposal.id, result.signature))],
@@ -2370,25 +2424,33 @@ async function recordLaunch(
       }
     }
   }
+  return ideaMarked;
 }
 
 async function runQueuedLaunch(
   proposal: Proposal,
   mode: LaunchMode,
   chatId: string,
-  actorId?: number
+  actorId?: number,
+  /** The job has been tried before. */
+  retry = false
 ): Promise<LaunchResult> {
   if (config.DRY_RUN) {
+    const members = await groupBuySize(proposal.id);
     return {
       launchpad: proposal.launchpad,
       dryRun: true,
-      message: `Dry run only. Would launch ${proposal.name} ($${proposal.symbol}) with ${mode} mode.${await customCaDryRunNote(
-        proposal
-      )}`
+      message: `Dry run only. Would launch ${proposal.name} ($${proposal.symbol}) with ${mode} mode.${
+        members > 0 ? ` ${members} group member${members === 1 ? "" : "s"} would buy along.` : ""
+      }${await customCaDryRunNote(proposal)}`
     };
   }
 
-  if (mode === "api") return launchProposal(proposal);
+  if (mode === "api") {
+    // Refuses when people have joined: their buys can't go out with a launch from the bot's own wallet.
+    await groupBuyRunFor(proposal, mode, "", retry);
+    return launchProposal(proposal);
+  }
 
   if (mode === "group") {
     const robinhoodWallet = isEvmLaunchpad(proposal.launchpad) ? await getOrCreateRobinhoodWallet("group", chatId) : undefined;
@@ -2408,7 +2470,12 @@ async function runQueuedLaunch(
         ? await launchWithBags(proposal, exportedWallet?.secretKey ?? "")
         : proposal.launchpad === "bonk"
         ? await launchWithPumpPortalApiKey(proposal, wallet!.apiKey)
-        : await launchWithPumpFunSdk(proposal, exportedWallet?.secretKey ?? "", wallet!.address);
+        : await launchWithPumpFunSdk(
+            proposal,
+            exportedWallet?.secretKey ?? "",
+            wallet!.address,
+            await groupBuyRunFor(proposal, mode, wallet!.address, retry)
+          );
     if (!result.dryRun && proposal.launchpad === "bonk" && exportedWallet) {
       const platformFee: PlatformFeeResult = await sendPlatformFeeIfEnabled(exportedWallet.secretKey, wallet!.address, customCaFeeSol(proposal)).catch(
         (error): PlatformFeeResult => ({
@@ -2438,7 +2505,8 @@ async function runQueuedLaunch(
   return launchWithPumpFunSdk(
     proposal,
     (await exportWalletSecretBase58("user", String(actorId))).secretKey,
-    wallet.address
+    wallet.address,
+    await groupBuyRunFor(proposal, mode, wallet.address, retry)
   );
 }
 
@@ -2481,7 +2549,9 @@ async function checkDailyLimit(checks: LaunchChecks, job: LaunchJob): Promise<vo
 async function checkSolanaLaunch(checks: LaunchChecks, proposal: Proposal, job: LaunchJob, walletAddress: string | undefined): Promise<void> {
   const devBuySol = proposal.devBuySol ?? config.DEFAULT_DEV_BUY_SOL;
   const platformFeeSol = platformFeeForProposal(proposal);
-  const requiredSol = devBuySol + priorityFeeForLaunchpad(proposal.launchpad) + platformFeeSol + config.LOCAL_LAUNCH_MIN_SOL_BUFFER;
+  const groupBuyExtra = launcherExtraSol(await groupBuySize(proposal.id), config.JITO_TIP_SOL);
+  const requiredSol =
+    devBuySol + priorityFeeForLaunchpad(proposal.launchpad) + platformFeeSol + groupBuyExtra + config.LOCAL_LAUNCH_MIN_SOL_BUFFER;
 
   if (config.MAX_DEV_BUY_SOL > 0 && devBuySol > config.MAX_DEV_BUY_SOL) {
     checks.problem(`dev buy ${devBuySol} SOL exceeds MAX_DEV_BUY_SOL ${config.MAX_DEV_BUY_SOL} SOL`);
@@ -3431,6 +3501,7 @@ async function applyRejectionText(
   }
   await cancelCustomCaIfRejected(proposal);
   await updateLaunchCard(proposal.id, "rejected");
+  await refreshGroupBuy(proposal.id);
   audit(ctx, "proposal_rejected", proposal.id, { reason });
 
   await ctx.reply(
@@ -3964,6 +4035,7 @@ async function startBot(): Promise<void> {
   logInfo("database_connected", { provider: "postgres" });
   // Resume jobs queued before a restart; the worker schedules its own wakeups from here.
   void launchJobWorker.run();
+  void settleGroupBuys();
   await loadPendingCustomCaOrders();
   await restoreDrafts().catch((error) => logError("wizard_drafts_load_failed", error));
   // A mint is only given up on half an hour after it was reserved, so look again once that has passed.

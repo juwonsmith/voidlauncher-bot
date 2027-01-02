@@ -122,7 +122,7 @@ async function getTransactionLogs(signature: string): Promise<string[]> {
   return result?.meta?.logMessages ?? [];
 }
 
-async function solanaRpc<T>(method: string, params: unknown[]): Promise<T | undefined> {
+export async function solanaRpc<T>(method: string, params: unknown[]): Promise<T | undefined> {
   const response = await fetch(config.SOLANA_RPC_URL, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

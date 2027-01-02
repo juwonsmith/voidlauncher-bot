@@ -63,5 +63,12 @@ export interface LaunchResult {
   platformFeeError?: string;
   curve?: string;
   feeShare?: string;
+  /** Members who bought as it launched. tokens: what each ordered, out of `supply`. */
+  groupBuy?: {
+    members: { id: number; name: string; tokens: bigint; outcome: "bought" | "failed" | "unknown" }[];
+    supply: bigint;
+    /** Left out right before the launch. */
+    dropped: { name: string; reason: string }[];
+  };
   message: string;
 }

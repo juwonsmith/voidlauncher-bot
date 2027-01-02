@@ -120,6 +120,25 @@ const envSchema = z.object({
   DEX_ORDER_MAX_USDC: z.coerce.number().positive().default(350),
   // How often paid orders are checked until DexScreener approves or rejects them.
   DEX_ORDER_POLL_MS: z.coerce.number().int().positive().default(120_000),
+  // Group first buy: members of a group buy a Pump.fun coin in the moment it launches, each from their own wallet. See
+  // groupBuy.ts. Off unless turned on here, and then still off for every coin until someone turns it on for that coin.
+  GROUP_FIRST_BUY_ENABLED: z
+    .string()
+    .default("false")
+    .transform((value) => value.toLowerCase() === "true"),
+  // Only these groups can turn it on: chat ids, separated by commas. Empty means every group.
+  GROUP_FIRST_BUY_CHAT_IDS: z
+    .string()
+    .default("")
+    .transform((value) => value.split(",").map((id) => id.trim()).filter(Boolean)),
+  GROUP_FIRST_BUY_MAX_MEMBERS: z.coerce.number().int().min(1).max(8).default(8),
+  // Shares of the coin's supply, in percent. The total counts the launch's own first buy.
+  GROUP_FIRST_BUY_MEMBER_PERCENT: z.coerce.number().positive().max(5).default(2),
+  GROUP_FIRST_BUY_TOTAL_PERCENT: z.coerce.number().positive().max(20).default(10),
+  GROUP_FIRST_BUY_OPEN_MINUTES: z.coerce.number().int().positive().max(1440).default(30),
+  // Jito sends the launch and the members' buys as one bundle. The launching wallet pays this tip; Jito's minimum is 0.000001.
+  JITO_TIP_SOL: z.coerce.number().min(0.000001).max(0.01).default(0.00005),
+  JITO_BLOCK_ENGINE_URL: z.string().default("https://mainnet.block-engine.jito.wtf"),
   BAGS_API_URL: z.string().default("https://public-api-v2.bags.fm/api/v1"),
   DEXSCREENER_API_URL: z.string().default("https://api.dexscreener.com")
 });

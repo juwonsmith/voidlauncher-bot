@@ -7,6 +7,7 @@ import {
   PublicKey,
   SystemProgram,
   Transaction,
+  type TransactionInstruction,
   VersionedTransaction
 } from "@solana/web3.js";
 import BN from "bn.js";
@@ -28,11 +29,13 @@ import {
   reserveCustomCaOrder
 } from "../db.js";
 import { feeRecipients } from "../feeShares.js";
+import { toLamports } from "../groupBuy.js";
 import { LaunchSentError, LaunchStoppedError, NonRetryableLaunchError } from "../launchErrors.js";
 import { effectiveFeeShares } from "../launchSettings.js";
 import { imageValidationSummary, validateImageFile } from "../imageValidation.js";
 import type { LaunchResult, Proposal } from "../types.js";
 import { decryptMintSecret, getSolBalance, readPoolMintSecret } from "../wallets.js";
+import { feeAccountsOf, launchWithGroup, type GroupBuyRun, type PreparedLaunch } from "./groupBuyLaunch.js";
 import {
   accountExists,
   broadcastSolanaLaunch,
@@ -50,7 +53,7 @@ type PumpSdkPackage = {
     bondingCurve: unknown;
     amount: BN;
   }) => BN;
-  OnlinePumpSdk: new (connection: Connection) => { fetchGlobal: () => Promise<unknown> };
+  OnlinePumpSdk: new (connection: Connection) => { fetchGlobal: () => Promise<PreparedLaunch["global"]> };
   PumpSdk: new () => {
     createAndBuyInstructions: (args: Record<string, unknown>) => Promise<unknown[]>;
     createSharingConfigWithSocialRecipients: (args: Record<string, unknown>) => Promise<unknown[]>;
@@ -160,7 +163,9 @@ export async function launchWithPumpPortalApiKey(proposal: Proposal, pumpPortalA
 export async function launchWithPumpFunSdk(
   proposal: Proposal,
   signerSecretKeyBase58: string,
-  signerAddress?: string
+  signerAddress?: string,
+  /** Members who buy as it launches. Without them it's an ordinary launch. */
+  groupBuy?: GroupBuyRun
 ): Promise<LaunchResult> {
   if (!proposal.image) {
     throw new Error("An image URL is required for Pump.fun metadata.");
@@ -190,7 +195,18 @@ export async function launchWithPumpFunSdk(
     const metadataUri = await uploadPumpMetadataToPinata(proposal);
     console.log(`[launch:${proposal.id}] metadata ready: ${metadataUri}`);
 
-    const signature = await sendPumpFunSdkCreateWithRetries(proposal, signerKeypair, mintSigner, mintKeypair, metadataUri);
+    const group = groupBuy
+      ? await launchWithGroup({
+          label: `launch:${proposal.id}`,
+          mint: mintSigner.publicKey,
+          launcher: signerKeypair,
+          firstBuyLamports: toLamports(proposal.devBuySol ?? config.DEFAULT_DEV_BUY_SOL),
+          run: groupBuy,
+          prepare: () => buildPumpFunSdkCreate(proposal, signerKeypair, mintSigner, mintKeypair, metadataUri)
+        })
+      : undefined;
+    const signature =
+      group?.launchSignature ?? (await sendPumpFunSdkCreateWithRetries(proposal, signerKeypair, mintSigner, mintKeypair, metadataUri));
     const feeSharing: FeeSharingResult = await configurePumpFunFeeSharingIfEnabled(proposal, signerKeypair, mintSigner.publicKey).catch(
       (error) => ({ error: errorMessage(error) })
     );
@@ -214,6 +230,7 @@ export async function launchWithPumpFunSdk(
       platformFeeSignature: platformFee.signature,
       platformFeeUrl: platformFee.url,
       platformFeeError: platformFee.error,
+      groupBuy: group && { members: group.members, supply: group.supply, dropped: groupBuy!.dropped },
       message: `Launched ${proposal.name} ($${proposal.symbol}).`
     };
   } catch (error) {
@@ -466,6 +483,20 @@ async function sendPumpFunSdkCreateRequest(
   mintKeypair: MintKeypair,
   metadataUri: string
 ): Promise<string> {
+  const { transaction } = await buildPumpFunSdkCreate(proposal, signerKeypair, mintSigner, mintKeypair, metadataUri);
+  const signature = bs58.encode(transaction.signature!);
+  await broadcastSolanaLaunch(solanaConnection(), transaction.serialize(), proposal.id);
+  return signature;
+}
+
+/** The launch with its first buy: built, signed and tested, but not sent. */
+async function buildPumpFunSdkCreate(
+  proposal: Proposal,
+  signerKeypair: Keypair,
+  mintSigner: Keypair,
+  mintKeypair: MintKeypair,
+  metadataUri: string
+): Promise<PreparedCreateTransaction & PreparedLaunch> {
   const mintAddress = mintSigner.publicKey.toBase58();
   if (mintAddress !== mintKeypair.address) {
     throw new Error(`Prepared mint address mismatch: ${mintKeypair.address} != ${mintAddress}.`);
@@ -499,22 +530,21 @@ async function sendPumpFunSdkCreateRequest(
     amount: tokenAmount
   });
 
-  const { transaction, priorityFee } = await preparePumpFunCreateTransaction(
+  const prepared = await preparePumpFunCreateTransaction(
     connection,
     createInstructions as Parameters<Transaction["add"]>,
     signerKeypair,
     mintSigner,
     priorityFeeForLaunchpad(proposal.launchpad)
   );
+  const { priorityFee } = prepared;
   console.log(
     priorityFee
       ? `[launch:${proposal.id}] priority fee ${priorityFee.sol} SOL (${priorityFee.microLamports} microLamports/CU, limit ${priorityFee.unitLimit} CU)`
       : `[launch:${proposal.id}] no room for a priority fee in this create transaction; sending without one`
   );
-
-  const signature = bs58.encode(transaction.signature!);
-  await broadcastSolanaLaunch(connection, transaction.serialize(), proposal.id);
-  return signature;
+  // The first buy is the last instruction.
+  return { ...prepared, global, feeAccounts: feeAccountsOf((createInstructions as TransactionInstruction[]).at(-1)!) };
 }
 
 const MAX_TRANSACTION_BYTES = 1232;
